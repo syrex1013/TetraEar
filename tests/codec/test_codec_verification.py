@@ -4,6 +4,7 @@ Ports and enhances verify_codec.py into proper pytest test suite.
 """
 
 import pytest
+import math
 import os
 import struct
 import subprocess
@@ -19,19 +20,24 @@ def get_codec_dir():
     return project_root / "tetraear" / "tetra_codec" / "bin"
 
 
-CODECS = {
-    'cdecoder': 'cdecoder.exe',
-    'ccoder': 'ccoder.exe',
-    'sdecoder': 'sdecoder.exe',
-    'scoder': 'scoder.exe',
-}
+CODEC_NAMES = ('cdecoder', 'ccoder', 'sdecoder', 'scoder')
+EXE_SUFFIX = '.exe' if os.name == 'nt' else ''
+CODECS = {name: name + EXE_SUFFIX for name in CODEC_NAMES}
+
+
+def codec_binary(codec_name):
+    """Return path to a codec binary, preferring the platform-native name."""
+    codec_dir = get_codec_dir()
+    for candidate in (codec_name + EXE_SUFFIX, codec_name, codec_name + '.exe'):
+        path = codec_dir / candidate
+        if path.exists():
+            return path
+    return codec_dir / (codec_name + EXE_SUFFIX)
 
 
 def codec_exists(codec_name):
     """Check if codec executable exists."""
-    codec_dir = get_codec_dir()
-    codec_path = codec_dir / CODECS[codec_name]
-    return codec_path.exists()
+    return codec_binary(codec_name).exists()
 
 
 def create_tetra_frame_binary():
@@ -63,8 +69,8 @@ class TestCodecVerification:
         """Setup for codec tests."""
         self.codec_dir = get_codec_dir()
         self.codecs = {}
-        for name, exe in CODECS.items():
-            codec_path = self.codec_dir / exe
+        for name in CODECS:
+            codec_path = codec_binary(name)
             self.codecs[name] = codec_path if codec_path.exists() else None
     
     def test_codec_directory_exists(self):
@@ -246,44 +252,41 @@ class TestCodecVerification:
             except:
                 pass
     
-    @pytest.mark.skipif(not codec_exists('scoder'), reason="scoder.exe not found")
+    @pytest.mark.skipif(not codec_exists('scoder'), reason="scoder binary not found")
     def test_scoder(self):
-        """Test scoder.exe (speech coder: speech samples -> serial vocoder bits)."""
+        """Test scoder (speech coder: speech samples -> serial vocoder bits + synthesis)."""
         codec_path = self.codecs['scoder']
         if codec_path is None:
-            pytest.skip("scoder.exe not found")
-        
-        # Create test signaling data
-        with tempfile.NamedTemporaryFile(mode='wb', delete=False, suffix='.sig') as tmp_in:
-            for i in range(100):
-                tmp_in.write(struct.pack('<h', i % 256))
+            pytest.skip("scoder binary not found")
+
+        # scoder reads 16-bit PCM speech samples, 240 samples per frame.
+        with tempfile.NamedTemporaryFile(mode='wb', delete=False, suffix='.raw') as tmp_in:
+            for i in range(2 * 240):
+                tmp_in.write(struct.pack('<h', int(8000 * math.sin(i / 10.0))))
             tmp_in_path = tmp_in.name
-        
-        tmp_out_path = tmp_in_path + ".out"
-        
+
+        tmp_serial_path = tmp_in_path + ".serial"
+        tmp_synth_path = tmp_in_path + ".synth"
+
         try:
-            result = subprocess.run(
-                [str(codec_path), tmp_in_path, tmp_out_path],
+            subprocess.run(
+                [str(codec_path), tmp_in_path, tmp_serial_path, tmp_synth_path],
                 capture_output=True,
                 text=True,
                 timeout=10
             )
-            
-            if os.path.exists(tmp_out_path):
-                output_size = os.path.getsize(tmp_out_path)
-                if output_size > 0:
-                    # Output exists, test passes
-                    pass
-                else:
-                    pytest.skip("scoder produced empty output")
-            else:
-                pytest.skip("scoder did not create output file")
+
+            serial_size = os.path.getsize(tmp_serial_path) if os.path.exists(tmp_serial_path) else 0
+            synth_size = os.path.getsize(tmp_synth_path) if os.path.exists(tmp_synth_path) else 0
+            if serial_size == 0 or synth_size == 0:
+                pytest.skip("scoder did not produce serial/synthesis output")
         finally:
             try:
                 if os.path.exists(tmp_in_path):
                     os.remove(tmp_in_path)
-                if os.path.exists(tmp_out_path):
-                    os.remove(tmp_out_path)
+                for path in (tmp_serial_path, tmp_synth_path):
+                    if os.path.exists(path):
+                        os.remove(path)
             except:
                 pass
     
