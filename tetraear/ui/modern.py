@@ -181,8 +181,8 @@ from PyQt6.QtWidgets import (
     QProgressBar, QSlider, QFileDialog, QMessageBox, QSplitter, QFrame,
     QScrollArea, QSizePolicy, QHeaderView, QDialog
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSize, QRect, QObject
-from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QLinearGradient, QPen, QBrush, QPixmap, QImage, QPainterPath, QIcon
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSize, QRect, QObject, QPointF
+from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QLinearGradient, QPen, QBrush, QPixmap, QImage, QPainterPath, QIcon, QPolygonF
 
 import numpy as np
 import sounddevice as sd
@@ -654,7 +654,7 @@ class WaterfallWidget(QWidget):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(400)
+        self.setMinimumHeight(160)
         self.waterfall_data = deque(maxlen=200)  # Keep for resizing
         self.freq_min = 390.0
         self.freq_max = 392.0
@@ -910,6 +910,8 @@ class WaterfallWidget(QWidget):
     
     def set_tuned_frequency(self, freq_mhz):
         """Set tuned frequency for display."""
+        if self.tuned_freq is not None and abs(self.tuned_freq - freq_mhz) < 1e-9:
+            return
         self.tuned_freq = freq_mhz
         self.view_center = freq_mhz
         self.update_view_range()
@@ -1134,50 +1136,57 @@ class WaterfallWidget(QWidget):
         
         # Draw spectrum trace (Filled Blue + White Outline)
         if self.current_fft is not None and len(self.current_fft) > 0 and len(self.current_freqs) > 0:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            
-            path = QPainterPath()
-            # Start at bottom left
-            path.moveTo(x, y + height)
-            
-            # Trace points
-            for i in range(len(self.current_fft)):
-                if i >= len(self.current_freqs):
-                    break
-                freq = self.current_freqs[i]
-                power = self.current_fft[i]
-                
+            freqs = np.asarray(self.current_freqs, dtype=np.float64)
+            powers = np.asarray(self.current_fft, dtype=np.float64)
+            n = min(len(freqs), len(powers))
+            freqs = freqs[:n]
+            powers = powers[:n]
+
+            if freq_range > 0:
+                visible = (freqs >= self.freq_min) & (freqs <= self.freq_max)
+                freqs = freqs[visible]
+                powers = powers[visible]
+
+            if len(freqs) >= 2:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
                 if freq_range > 0:
-                    x_pos = x + int(((freq - self.freq_min) / freq_range) * width)
+                    xs = x + (freqs - self.freq_min) / freq_range * width
                 else:
-                    x_pos = x + int((i / len(self.current_fft)) * width)
-                
+                    xs = x + np.linspace(0.0, float(width), len(freqs))
+
                 if power_range > 0:
-                    normalized = (power - self.power_min) / power_range
-                    # Clamp to view
-                    normalized = max(0, min(1, normalized))
-                    y_pos = y + int((1 - normalized) * height)
+                    normalized = np.clip((powers - self.power_min) / power_range, 0.0, 1.0)
+                    ys = y + (1.0 - normalized) * height
                 else:
-                    y_pos = y + height
-                
-                path.lineTo(x_pos, y_pos)
-            
-            # End at bottom right
-            path.lineTo(x + width, y + height)
-            path.closeSubpath()
-            
-            # Fill with gradient (Blue to Transparent) - Subtle
-            gradient = QLinearGradient(x, y, x, y + height)
-            gradient.setColorAt(0, QColor(0, 100, 255, 50))  # Very transparent
-            gradient.setColorAt(1, QColor(0, 50, 150, 10))
-            painter.fillPath(path, gradient)
-            
-            # Draw outline (White) - Thinner, crisper
-            pen = QPen(QColor(255, 255, 255), 1.0)
-            painter.setPen(pen)
-            painter.drawPath(path)
-            
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                    ys = np.full(len(freqs), float(y + height))
+
+                # Keep at most one point per pixel column so wide FFTs stay cheap to draw.
+                if len(xs) > width * 2:
+                    step = int(np.ceil(len(xs) / (width * 2)))
+                    xs = xs[::step]
+                    ys = ys[::step]
+
+                path = QPainterPath()
+                # Start at bottom left
+                path.moveTo(float(x), float(y + height))
+                path.addPolygon(QPolygonF([QPointF(float(px), float(py)) for px, py in zip(xs, ys)]))
+                # End at bottom right
+                path.lineTo(float(x + width), float(y + height))
+                path.closeSubpath()
+
+                # Fill with gradient (Blue to Transparent) - Subtle
+                gradient = QLinearGradient(x, y, x, y + height)
+                gradient.setColorAt(0, QColor(0, 100, 255, 50))  # Very transparent
+                gradient.setColorAt(1, QColor(0, 50, 150, 10))
+                painter.fillPath(path, gradient)
+
+                # Draw outline (White) - Thinner, crisper
+                pen = QPen(QColor(255, 255, 255), 1.0)
+                painter.setPen(pen)
+                painter.drawPath(path)
+
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         
         # Draw tuned frequency marker and bandwidth lines (Red)
         if self.tuned_freq is not None and freq_range > 0:
@@ -1371,7 +1380,7 @@ class ScannerDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Frequency Scanner")
-        self.setMinimumSize(800, 600)
+        self.setMinimumSize(640, 480)
         self.resize(900, 700)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowCloseButtonHint | Qt.WindowType.WindowMinMaxButtonsHint)
         self.init_ui()
@@ -1806,6 +1815,7 @@ class CaptureThread(QThread):
         self.gain = 50  # Default gain per user specification
         self.auto_decrypt = True
         self.monitor_raw = False  # New flag
+        self.bias_tee = False
         self.pending_freq = None
         self.last_signal_time = 0
         self.encryption_keys = []  # List of keys for bruteforce
@@ -1819,6 +1829,12 @@ class CaptureThread(QThread):
         
     def set_monitor_raw(self, enabled):
         self.monitor_raw = enabled
+
+    def set_bias_tee(self, enabled):
+        """Enable/disable the RTL-SDR 5V bias tee."""
+        self.bias_tee = bool(enabled)
+        if self.capture:
+            self.capture.set_bias_tee(self.bias_tee)
         
     def set_frequency(self, freq):
         """Set tuning frequency."""
@@ -1860,9 +1876,15 @@ class CaptureThread(QThread):
         import time
         self.running = True
         last_spectrum_update = 0
-        spectrum_update_interval = 0.005  # ~200 Hz (5ms) for ultra-fast updates
+        spectrum_update_interval = 0.04  # ~25 Hz is smooth and leaves the UI thread responsive
         last_status_update = 0
         status_update_interval = 0.1  # 10 Hz for status updates
+
+        # FFT helpers are constant for a given sample rate: build them once.
+        n_fft = 2048
+        fft_window = None
+        fft_freqs = None
+        fft_rate = None
         
         try:
             self.status_update.emit("Initializing RTL-SDR...")
@@ -1870,7 +1892,8 @@ class CaptureThread(QThread):
             self.capture = RTLCapture(
                 frequency=self.frequency,
                 sample_rate=self.sample_rate,
-                gain=self.gain
+                gain=self.gain,
+                bias_tee=self.bias_tee
             )
             
             if not self.capture.open():
@@ -1919,15 +1942,17 @@ class CaptureThread(QThread):
                     
                     # Compute spectrum with proper windowing
                     # Use a fixed FFT size for consistent display resolution
-                    n_fft = 2048
                     if len(samples) >= n_fft:
                         # Take a slice for spectrum analysis
                         fft_samples = samples[:n_fft]
-                        window = np.hanning(n_fft)
+                        if fft_window is None or fft_rate != self.sample_rate:
+                            fft_window = np.hanning(n_fft)
+                            fft_freqs = np.fft.fftshift(np.fft.fftfreq(n_fft, 1/self.sample_rate))
+                            fft_rate = self.sample_rate
                         
                         # Compute FFT
-                        fft = np.fft.fftshift(np.fft.fft(fft_samples * window))
-                        freqs = np.fft.fftshift(np.fft.fftfreq(n_fft, 1/self.sample_rate))
+                        fft = np.fft.fftshift(np.fft.fft(fft_samples * fft_window))
+                        freqs = fft_freqs
                         
                         # Power in dBFS (normalized)
                         # 20*log10(abs(fft)/N) gives dB relative to full scale sine wave
@@ -1937,7 +1962,7 @@ class CaptureThread(QThread):
                         # Shift to actual frequency
                         freqs_actual = freqs + self.frequency
                         
-                        # Throttle spectrum updates to ~60 Hz for live feel
+                        # Throttle spectrum updates so the UI thread keeps up
                         current_time = time.time()
                         if current_time - last_spectrum_update >= spectrum_update_interval:
                             self.spectrum_update.emit(freqs_actual, power)
@@ -2418,7 +2443,7 @@ class ModernTetraGUI(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("TetraEar - Professional TETRA Decoder v2.3")
-        self.setGeometry(100, 100, 1600, 1100)
+        self._apply_adaptive_geometry()
         
         # Set application icon
         self.set_app_icon()
@@ -2532,6 +2557,7 @@ class ModernTetraGUI(QMainWindow):
         self.auto_decrypt_cb.setChecked(s.get("auto_decrypt", True))
         self.hear_voice_cb.setChecked(s.get("monitor_audio", True))
         self.monitor_raw_cb.setChecked(s.get("monitor_raw", False))
+        self.bias_tee_cb.setChecked(bool(s.get("bias_tee", False)))
         
         # Update presets
         self.update_presets()
@@ -2564,6 +2590,21 @@ class ModernTetraGUI(QMainWindow):
         """Show about dialog with banner."""
         dlg = AboutDialog(self)
         dlg.exec()
+
+    def _apply_adaptive_geometry(self) -> None:
+        """Size the window to the available screen so it fits below 1920x1080."""
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1600, 1100)
+
+        width = min(1600, max(640, int(avail.width() * 0.92)))
+        height = min(1100, max(480, int(avail.height() * 0.92)))
+
+        self.setMinimumSize(min(900, width), min(640, height))
+        self.resize(width, height)
+        self.move(
+            avail.x() + max(0, (avail.width() - width) // 2),
+            avail.y() + max(0, (avail.height() - height) // 2),
+        )
 
     def set_app_icon(self):
         """Load and set application icon from assets folder."""
@@ -2631,19 +2672,28 @@ class ModernTetraGUI(QMainWindow):
         main_splitter.setChildrenCollapsible(False)
         self._main_splitter = main_splitter
         
-        # Top controls - with proper size policy
+        # Top controls - scrollable so the window still fits on small screens
         control_panel = self.create_control_panel()
-        control_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        control_panel.setMinimumHeight(300)
+        control_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._control_panel = control_panel
-        main_splitter.addWidget(control_panel)
+
+        control_scroll = QScrollArea()
+        control_scroll.setWidgetResizable(True)
+        control_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        control_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        control_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        control_scroll.setWidget(control_panel)
+        control_scroll.setMinimumHeight(180)
+        control_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._control_scroll = control_scroll
+        main_splitter.addWidget(control_scroll)
         
         # Waterfall spectrum - with proportional sizing
         spectrum_group = QGroupBox("Spectrum Analyzer")
         spectrum_layout = QVBoxLayout()
         spectrum_layout.setContentsMargins(5, 5, 5, 5)
         self.waterfall = WaterfallWidget()
-        self.waterfall.setMinimumHeight(200)
+        self.waterfall.setMinimumHeight(140)
         self.waterfall.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         spectrum_layout.addWidget(self.waterfall)
         spectrum_group.setLayout(spectrum_layout)
@@ -2684,7 +2734,7 @@ class ModernTetraGUI(QMainWindow):
         stats_widget = self.create_stats_tab()
         tabs.addTab(stats_widget, "📊 Statistics")
         
-        tabs.setMinimumHeight(200)
+        tabs.setMinimumHeight(140)
         main_splitter.addWidget(tabs)
         
         # Set initial sizes after layout is realized (make sure the full control panel is visible).
@@ -2712,17 +2762,14 @@ class ModernTetraGUI(QMainWindow):
         if total_h <= 0:
             total_h = self.height()
 
-        # Aim to show all top control groups without scrolling.
+        # Show all top control groups when there is room, never more than 60% of the height.
         control_hint = control_panel.sizeHint().height()
-        control_target = min(max(control_hint + 40, 520), int(total_h * 0.62))
+        control_target = min(control_hint + 8, max(160, int(total_h * 0.60)))
 
-        # Keep spectrum and tabs usable too.
-        spectrum_min = 220
-        tabs_min = 260
+        # Keep spectrum and tabs usable at any resolution.
         remaining = max(0, total_h - control_target)
-
-        spectrum_target = max(spectrum_min, int(remaining * 0.45))
-        tabs_target = max(tabs_min, remaining - spectrum_target)
+        spectrum_target = max(120, int(remaining * 0.45))
+        tabs_target = max(120, remaining - spectrum_target)
 
         splitter.setSizes([control_target, spectrum_target, tabs_target])
     
@@ -2952,6 +2999,12 @@ class ModernTetraGUI(QMainWindow):
         self.monitor_raw_cb.setToolTip("Listen to raw FM demodulated audio (debug)")
         self.monitor_raw_cb.toggled.connect(self.on_monitor_raw_toggled)
         options_layout.addWidget(self.monitor_raw_cb)
+        
+        self.bias_tee_cb = QCheckBox("⚡ Bias-T (5V)")
+        self.bias_tee_cb.setChecked(False)
+        self.bias_tee_cb.setToolTip("Feed 5V power to an external LNA/amplifier through the antenna port")
+        self.bias_tee_cb.toggled.connect(self.on_bias_tee_toggled)
+        options_layout.addWidget(self.bias_tee_cb)
         
         options_group.setLayout(options_layout)
         middle_col.addWidget(options_group)
@@ -3558,6 +3611,17 @@ class ModernTetraGUI(QMainWindow):
             if getattr(self.capture_thread, "decoder", None):
                 self.capture_thread.decoder.auto_decrypt = bool(checked)
 
+    def on_bias_tee_toggled(self, checked):
+        """Handle Bias-T toggle."""
+        try:
+            self.settings_manager.set("bias_tee", bool(checked))
+            self.settings_manager.save()
+        except Exception as exc:
+            logger.debug("Failed to persist bias_tee setting: %s", exc)
+        if self.capture_thread:
+            self.capture_thread.set_bias_tee(bool(checked))
+        self.log(f"Bias-T {'enabled' if checked else 'disabled'}")
+
     def on_preset_changed(self, text):
         """Handle frequency preset."""
         # Extract frequency from text "390.000 MHz - Label"
@@ -3836,6 +3900,7 @@ class ModernTetraGUI(QMainWindow):
             self.capture_thread.sample_rate = sample_rate
             self.capture_thread.auto_decrypt = self.auto_decrypt_cb.isChecked()
             self.capture_thread.set_monitor_raw(self.monitor_raw_cb.isChecked())
+            self.capture_thread.set_bias_tee(self.bias_tee_cb.isChecked())
             if self.encryption_keys:
                 self.capture_thread.set_keys(self.encryption_keys)
             
@@ -5087,7 +5152,8 @@ class ModernTetraGUI(QMainWindow):
         self.decrypt_label.setText(f"🔒 {self.decrypted_count}/{self.frame_count}")
         
         # Update recording status
-        if self.recording_active and self.recording_start_time:
+        live = bool(self.recording_active and self.recording_start_time)
+        if live:
             duration = datetime.now() - self.recording_start_time
             seconds = int(duration.total_seconds())
             hours = seconds // 3600
@@ -5103,32 +5169,16 @@ class ModernTetraGUI(QMainWindow):
                     size_str = f"{size_bytes/1024:.1f} KB"
             
             self.recording_status_label.setText(f"🔴 LIVE | {hours:02}:{minutes:02}:{secs:02} | {size_str}")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #ff0000; background-color: #220000;")
         else:
             self.recording_status_label.setText("⚫ Not Recording")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #888888;")
-        
-        # Update recording status
-        if self.recording_active and self.recording_start_time:
-            duration = datetime.now() - self.recording_start_time
-            seconds = int(duration.total_seconds())
-            hours = seconds // 3600
-            minutes = (seconds % 3600) // 60
-            secs = seconds % 60
-            
-            size_str = "0 B"
-            if hasattr(self, 'current_wav_file') and os.path.exists(self.current_wav_file):
-                size_bytes = os.path.getsize(self.current_wav_file)
-                if size_bytes > 1024*1024:
-                    size_str = f"{size_bytes/(1024*1024):.1f} MB"
-                else:
-                    size_str = f"{size_bytes/1024:.1f} KB"
-            
-            self.recording_status_label.setText(f"🔴 LIVE | {hours:02}:{minutes:02}:{secs:02} | {size_str}")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #ff0000; background-color: #220000;")
-        else:
-            self.recording_status_label.setText("⚫ Not Recording")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #888888;")
+
+        # Restyling on every tick forces a repaint, so only do it when the state flips.
+        if getattr(self, "_recording_live_style", None) != live:
+            self._recording_live_style = live
+            self.recording_status_label.setStyleSheet(
+                "font-weight: bold; padding: 5px; color: #ff0000; background-color: #220000;"
+                if live else "font-weight: bold; padding: 5px; color: #888888;"
+            )
     
     def update_tetra_status(self):
         """Update TETRA signal detection status indicator."""

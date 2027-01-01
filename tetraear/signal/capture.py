@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 class RTLCapture:
     """Handles RTL-SDR device configuration and signal capture."""
     
-    def __init__(self, frequency=400e6, sample_rate=1.8e6, gain='auto'):
+    def __init__(self, frequency=400e6, sample_rate=1.8e6, gain='auto', bias_tee=False):
         """
         Initialize RTL-SDR capture.
         
@@ -55,10 +55,12 @@ class RTLCapture:
             frequency: Center frequency in Hz
             sample_rate: Sample rate in Hz
             gain: Gain setting ('auto' or numeric value)
+            bias_tee: Enable the 5V bias tee on the antenna port
         """
         self.frequency = frequency
         self.sample_rate = sample_rate
         self.gain = gain
+        self.bias_tee = bool(bias_tee)
         self.sdr = None
         
     def open(self):
@@ -95,11 +97,7 @@ class RTLCapture:
                 self.sdr.gain = float(self.gain)
             else:
                 self.sdr.gain = self.gain
-            try:
-                self.sdr.set_bias_tee(False)
-            except AttributeError:
-                # Older librtlsdr.dll doesn't have this function
-                pass
+            self._apply_bias_tee()
             
             # Try to get serial, but don't fail if we can't
             try:
@@ -139,6 +137,28 @@ class RTLCapture:
                 logger.error("=" * 60)
             
             return False
+    
+    def _apply_bias_tee(self):
+        """Push the current bias-tee state to the opened device."""
+        if self.sdr is None:
+            return False
+        try:
+            self.sdr.set_bias_tee(self.bias_tee)
+        except (AttributeError, NotImplementedError):
+            # Older librtlsdr.dll / clone drivers don't expose set_bias_tee
+            logger.warning("Bias-T not supported by this RTL-SDR driver")
+            return False
+        except Exception as e:
+            logger.warning(f"Failed to set Bias-T: {e}")
+            return False
+        logger.info(f"Bias-T: {'ON' if self.bias_tee else 'OFF'}")
+        return True
+
+    def set_bias_tee(self, enabled: bool):
+        """Enable or disable the 5V bias tee on the antenna port."""
+        self.bias_tee = bool(enabled)
+        if self.sdr is not None:
+            self._apply_bias_tee()
     
     def read_samples(self, num_samples=1024*1024):
         """
