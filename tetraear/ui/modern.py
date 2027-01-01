@@ -332,6 +332,7 @@ class SettingsManager:
         "auto_decrypt": True,
         "monitor_audio": False,
         "monitor_raw": False,
+        "bias_tee": False,
         "gain": 50.0,
         "sample_rate": 2.4e6,
         "last_frequency": 390.865,
@@ -476,6 +477,18 @@ class SettingsDialog(QDialog):
         audio_group.setLayout(audio_layout)
         layout.addWidget(audio_group)
         
+        # SDR Settings
+        sdr_group = QGroupBox("SDR")
+        sdr_layout = QVBoxLayout()
+        
+        self.bias_tee_cb = QCheckBox("Enable 5V Bias-T on antenna port")
+        self.bias_tee_cb.setChecked(bool(self.settings.get("bias_tee", False)))
+        self.bias_tee_cb.setToolTip("Feed 5V to an external LNA/amplifier through the antenna port.")
+        sdr_layout.addWidget(self.bias_tee_cb)
+        
+        sdr_group.setLayout(sdr_layout)
+        layout.addWidget(sdr_group)
+        
         # Appearance Settings
         app_group = QGroupBox("Appearance")
         app_layout = QVBoxLayout()
@@ -505,6 +518,7 @@ class SettingsDialog(QDialog):
     def save_settings(self):
         self.settings.set("save_silence", self.save_silence_cb.isChecked())
         self.settings.set("export_mp3", self.export_mp3_cb.isChecked())
+        self.settings.set("bias_tee", self.bias_tee_cb.isChecked())
         self.settings.set("audio_device", self.audio_device_combo.currentData())
         self.settings.set("theme", self.theme_combo.currentText())
         self.settings.save()
@@ -2557,7 +2571,9 @@ class ModernTetraGUI(QMainWindow):
         self.auto_decrypt_cb.setChecked(s.get("auto_decrypt", True))
         self.hear_voice_cb.setChecked(s.get("monitor_audio", True))
         self.monitor_raw_cb.setChecked(s.get("monitor_raw", False))
+        self.bias_tee_cb.blockSignals(True)
         self.bias_tee_cb.setChecked(bool(s.get("bias_tee", False)))
+        self.bias_tee_cb.blockSignals(False)
         
         # Update presets
         self.update_presets()
@@ -2573,8 +2589,10 @@ class ModernTetraGUI(QMainWindow):
         """Open settings dialog."""
         dlg = SettingsDialog(self.settings_manager, self)
         if dlg.exec():
-            # Apply settings immediately if needed
-            pass
+            # Keep the in-window option in sync (its handler applies it live).
+            bias_tee = bool(self.settings_manager.get("bias_tee", False))
+            if self.bias_tee_cb.isChecked() != bias_tee:
+                self.bias_tee_cb.setChecked(bias_tee)
 
     def save_current_freq(self):
         """Open save frequency dialog."""
