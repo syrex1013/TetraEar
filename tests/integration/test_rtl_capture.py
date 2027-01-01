@@ -178,6 +178,34 @@ class TestRTLCapture:
         finally:
             capture_module.RTL_SDR_AVAILABLE = original_available
 
+    def test_open_reports_missing_library_reason(self, caplog):
+        """Test that an rtlsdr import failure is logged with an actionable hint."""
+        import tetraear.signal.capture as capture_module
+        capture = RTLCapture()
+        original_available = capture_module.RTL_SDR_AVAILABLE
+        original_error = capture_module.RTL_SDR_IMPORT_ERROR
+        try:
+            capture_module.RTL_SDR_AVAILABLE = False
+            capture_module.RTL_SDR_IMPORT_ERROR = "function 'rtlsdr_set_dithering' not found"
+            with caplog.at_level("ERROR", logger="tetraear.signal.capture"):
+                assert capture.open() is False
+            assert "RTL-SDR library not available" in caplog.text
+            assert "rtlsdr_set_dithering" in caplog.text
+            assert "pyrtlsdrlib" in caplog.text
+        finally:
+            capture_module.RTL_SDR_AVAILABLE = original_available
+            capture_module.RTL_SDR_IMPORT_ERROR = original_error
+
+    def test_describe_import_error(self):
+        """Test the hint returned for each kind of rtlsdr import failure."""
+        import tetraear.signal.capture as capture_module
+        missing_module = capture_module._describe_import_error("No module named 'rtlsdr'")
+        assert "requirements.txt" in missing_module
+        missing_library = capture_module._describe_import_error(
+            "Error loading librtlsdr. Make sure librtlsdr is in your path"
+        )
+        assert "pyrtlsdrlib" in missing_library
+
 
 @pytest.mark.integration
 class TestBiasTee:

@@ -75,6 +75,13 @@ cd TetraEar
 pip install -r requirements.txt
 ```
 
+This installs `pyrtlsdr` together with `pyrtlsdrlib`, the package that provides an
+up-to-date `librtlsdr` build. Recent `pyrtlsdr` releases need a library exporting
+`rtlsdr_set_dithering`, which the DLL bundled in `tetraear/bin/` does not have; with
+`pyrtlsdrlib` installed, `pyrtlsdr` loads its own library first and the bundled DLL is
+ignored. If you installed the dependencies before this change, run
+`pip install --upgrade pyrtlsdr pyrtlsdrlib`.
+
 ### 3️⃣ (Optional) Install TETRA Codec
 Place `cdecoder` and `sdecoder` (or `cdecoder.exe` / `sdecoder.exe` on Windows) in `tetraear/tetra_codec/bin/`, or build them with:
 ```bash
