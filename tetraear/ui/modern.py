@@ -186,7 +186,8 @@ from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QLinearGradient, QPen
 
 import numpy as np
 import sounddevice as sd
-from scipy.signal import resample
+from math import gcd
+from scipy.signal import resample, resample_poly
 import subprocess
 import tempfile
 
@@ -2412,6 +2413,82 @@ class CaptureThread(QThread):
                 logger.debug(f"Error stopping raw audio recording: {e}")
 
 
+VOICE_SAMPLE_RATE = 8000
+RAW_MONITOR_SAMPLE_RATE = 48000
+AUDIO_FALLBACK_RATES = (48000, 44100, 96000, 32000, 16000, 8000)
+
+
+def resample_audio(data, src_rate, dst_rate):
+    """Resample a mono signal from src_rate to dst_rate (float32 out)."""
+    arr = np.asarray(data, dtype=np.float32).ravel()
+    if arr.size == 0 or src_rate <= 0 or dst_rate <= 0 or int(src_rate) == int(dst_rate):
+        return arr
+    g = gcd(int(src_rate), int(dst_rate))
+    up = int(dst_rate) // g
+    down = int(src_rate) // g
+    if up > 2000 or down > 2000 or arr.size < 2:
+        n_out = max(1, int(round(arr.size * float(dst_rate) / float(src_rate))))
+        x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        return np.interp(x_new, x_old, arr).astype(np.float32)
+    try:
+        return resample_poly(arr, up, down, padtype="line").astype(np.float32)
+    except TypeError:
+        return resample_poly(arr, up, down).astype(np.float32)
+
+
+def query_output_samplerate(device):
+    """Return the default samplerate reported for an output device, or None."""
+    try:
+        info = sd.query_devices(device, "output")
+        rate = info["default_samplerate"] if isinstance(info, dict) else info.default_samplerate
+        rate = float(rate)
+        if rate > 0:
+            return int(round(rate))
+    except Exception:
+        pass
+    return None
+
+
+def candidate_sample_rates(device):
+    """Device default rate first, then common rates as fallbacks."""
+    rates = []
+    preferred = query_output_samplerate(device)
+    if preferred:
+        rates.append(preferred)
+    for rate in AUDIO_FALLBACK_RATES:
+        if rate not in rates:
+            rates.append(rate)
+    return rates
+
+
+def open_output_stream(device):
+    """Open and start a mono float32 OutputStream at a rate the device accepts.
+
+    Returns (stream, rate, error); stream is None on failure with error set.
+    """
+    last_error = None
+    for rate in candidate_sample_rates(device):
+        stream = None
+        try:
+            stream = sd.OutputStream(
+                samplerate=rate,
+                channels=1,
+                dtype="float32",
+                device=device,
+            )
+            stream.start()
+            return stream, rate, None
+        except Exception as e:
+            last_error = e
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+    return None, None, last_error
+
+
 class ModernTetraGUI(QMainWindow):
     """Modern TETRA decoder GUI."""
     
@@ -3959,27 +4036,76 @@ class ModernTetraGUI(QMainWindow):
         )
     
     def init_audio(self):
-        """Initialize audio stream."""
+        """Initialize audio stream at a sample rate the selected device supports."""
+        self.audio_stream = None
+        self.audio_stream_rate = None
+        device = None
         try:
             device = self.settings_manager.get("audio_device", None)
-            self.audio_stream = sd.OutputStream(
-                samplerate=8000,  # TETRA voice is usually 8kHz
-                channels=1,
-                dtype='float32',
-                device=device
+        except Exception:
+            pass
+        stream, rate, error = open_output_stream(device)
+        if stream is None and device is not None:
+            audio_logger.warning(
+                "Audio device %s unusable (%s); falling back to default output device",
+                device, error,
             )
-            self.audio_stream.start()
+            stream, rate, error = open_output_stream(None)
+        if stream is None:
+            audio_logger.warning("Audio init failed: %s", error)
+            if not getattr(self, '_audio_init_warned', False):
+                self._audio_init_warned = True
+                self.log(f"Audio output unavailable: {error}", "#ffaa00")
+            return False
+        self.audio_stream = stream
+        self.audio_stream_rate = rate
+        self._audio_init_warned = False
+        audio_logger.info("Audio output opened: rate=%d Hz", rate)
+        return True
+
+    def _reset_audio_stream(self):
+        stream = getattr(self, 'audio_stream', None)
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        self.audio_stream = None
+        self.audio_stream_rate = None
+
+    def _play_audio(self, data, src_rate):
+        """Resample to the stream rate and write it, opening the stream on demand."""
+        if getattr(self, 'audio_stream', None) is None or getattr(self, 'audio_stream_rate', None) is None:
+            if not self.init_audio():
+                return
+        try:
+            samples = resample_audio(data, src_rate, self.audio_stream_rate)
+            if samples.size == 0:
+                return
+            if not self.audio_stream.active:
+                try:
+                    self.audio_stream.stop()
+                except Exception:
+                    pass
+                self.audio_stream.start()
+            self.audio_stream.write(samples)
         except Exception as e:
-            self.log(f"Audio init error: {e}")
+            logger.debug(f"Audio playback error: {e}")
+            audio_logger.debug("Audio playback error: %s", e)
+            self._reset_audio_stream()
 
     @pyqtSlot(np.ndarray)
     def on_raw_audio(self, data):
         """Play raw audio data."""
-        if hasattr(self, 'audio_stream') and self.audio_stream and self.monitor_raw_cb.isChecked():
-            try:
-                self.audio_stream.write(data.astype(np.float32))
-            except Exception:
-                pass
+        try:
+            if self.monitor_raw_cb.isChecked():
+                self._play_audio(data, RAW_MONITOR_SAMPLE_RATE)
+        except Exception as e:
+            logger.debug(f"Raw audio monitor error: {e}")
 
     @pyqtSlot(np.ndarray)
     def on_voice_audio(self, data):
@@ -4035,35 +4161,9 @@ class ModernTetraGUI(QMainWindow):
         if self.hear_voice_cb.isChecked() and len(data) > 0:
             play_data = np.clip(data.astype(np.float32), -1.0, 1.0)
             try:
-                # Ensure audio stream exists and is started
-                if not hasattr(self, 'audio_stream') or self.audio_stream is None:
-                    self.init_audio()
-                
-                if hasattr(self, 'audio_stream') and self.audio_stream:
-                    # Check if stream is active, restart if needed
-                    if not self.audio_stream.active:
-                        try:
-                            self.audio_stream.stop()
-                        except:
-                            pass
-                        self.audio_stream.start()
-                    
-                    # Write audio data - YOU WILL HEAR THIS LIVE!
-                    self.audio_stream.write(play_data)
+                self._play_audio(play_data, VOICE_SAMPLE_RATE)
             except Exception as e:
                 logger.debug(f"Audio playback error: {e}")
-                # Try to reinitialize audio stream
-                try:
-                    if hasattr(self, 'audio_stream') and self.audio_stream:
-                        try:
-                            self.audio_stream.stop()
-                        except:
-                            pass
-                    self.init_audio()
-                    if hasattr(self, 'audio_stream') and self.audio_stream:
-                        self.audio_stream.write(play_data)
-                except Exception as e2:
-                    logger.debug(f"Audio reinit failed: {e2}")
 
     def save_recording(self):
         """Close current recording file."""
