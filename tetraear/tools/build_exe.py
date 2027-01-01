@@ -7,6 +7,7 @@ import os
 import sys
 import shutil
 import subprocess
+from importlib.util import find_spec
 from pathlib import Path
 from datetime import datetime
 import re
@@ -229,6 +230,12 @@ def build_exe():
     # Add hidden imports
     for imp in hidden_imports:
         cmd.append(f"--hidden-import={imp}")
+
+    # Bundle the newer librtlsdr binaries shipped by pyrtlsdrlib when present,
+    # otherwise pyrtlsdr falls back to the outdated DLL from tetraear/bin.
+    if find_spec("pyrtlsdrlib") is not None:
+        cmd.append("--collect-all=pyrtlsdrlib")
+        print("[OK] Bundling pyrtlsdrlib libraries")
     
     # Add icon if available (optional)
     # Try .ico first, then .png from assets folder

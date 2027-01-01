@@ -28,6 +28,7 @@ import logging
 import warnings
 
 # Lazy import of RtlSdr to avoid DLL loading issues during import
+RTL_SDR_IMPORT_ERROR = None
 try:
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -37,11 +38,37 @@ try:
         )
         from rtlsdr import RtlSdr
     RTL_SDR_AVAILABLE = True
-except (ImportError, OSError):
+except Exception as exc:  # ctypes raises AttributeError when librtlsdr lacks a symbol
     RTL_SDR_AVAILABLE = False
     RtlSdr = None  # type: ignore
+    RTL_SDR_IMPORT_ERROR = str(exc) or exc.__class__.__name__
 
 logger = logging.getLogger(__name__)
+
+RTLSDR_INSTALL_HINT = (
+    "Install or repair the RTL-SDR libraries with: "
+    "pip install --upgrade pyrtlsdr pyrtlsdrlib"
+)
+
+
+def _describe_import_error(error):
+    """Turn an rtlsdr import failure into an actionable message."""
+    if not error:
+        return RTLSDR_INSTALL_HINT
+    text = error.lower()
+    if "no module named" in text:
+        return "The pyrtlsdr package is missing. Install dependencies with: pip install -r requirements.txt"
+    if "not found" in text or "undefined symbol" in text:
+        return (
+            "The librtlsdr library in use is older than the installed pyrtlsdr "
+            "(missing symbol). " + RTLSDR_INSTALL_HINT
+        )
+    if "error loading librtlsdr" in text or "could not load" in text or "cannot open" in text:
+        return (
+            "librtlsdr could not be loaded. " + RTLSDR_INSTALL_HINT +
+            ", or make sure librtlsdr is installed and on PATH."
+        )
+    return RTLSDR_INSTALL_HINT
 
 
 class RTLCapture:
@@ -73,6 +100,9 @@ class RTLCapture:
         """
         if not RTL_SDR_AVAILABLE:
             logger.error("RTL-SDR library not available")
+            if RTL_SDR_IMPORT_ERROR:
+                logger.error(f"Import error: {RTL_SDR_IMPORT_ERROR}")
+            logger.error(_describe_import_error(RTL_SDR_IMPORT_ERROR))
             return False
         
         try:
