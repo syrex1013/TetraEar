@@ -76,10 +76,11 @@ pip install -r requirements.txt
 ```
 
 ### 3️⃣ (Optional) Install TETRA Codec
-Place `cdecoder.exe` and `sdecoder.exe` in `tetraear/tetra_codec/bin/` directory, or run:
+Place `cdecoder` and `sdecoder` (or `cdecoder.exe` / `sdecoder.exe` on Windows) in `tetraear/tetra_codec/bin/`, or build them with:
 ```bash
 python -m tetraear.tools.install_tetra_codec
 ```
+On Linux/macOS the installer builds native binaries (requires `gcc` and `make`); on Windows it builds the `.exe` binaries under MSYS2. You can also pass a local ETSI codec archive as the first argument to work offline.
 
 ### 4️⃣ Verify Installation
 ```bash
