@@ -57,6 +57,35 @@ def _reference_score(bits: np.ndarray) -> int:
     return matches
 
 
+def _reference_candidates(bits: np.ndarray) -> list[tuple[int, TrainSeq]]:
+    """Scalar reference for the strongest-non-overlapping burst selection."""
+    if len(bits) < 510:
+        return []
+    hard = (np.asarray(bits) != 0).astype(np.uint8)
+    candidates: list[tuple[float, int, TrainSeq]] = []
+    for pos in range(0, len(hard) - 510 + 1, 2):
+        sync_corr = float(np.mean(hard[pos + 214 : pos + 214 + len(Y_BITS)] == Y_BITS))
+        norm_window = hard[pos + 244 : pos + 244 + len(N_BITS)]
+        norm_scores = [
+            (float(np.mean(norm_window == pattern)), seq)
+            for pattern, seq in ((N_BITS, TrainSeq.NORM_1), (P_BITS, TrainSeq.NORM_2), (Q_BITS, TrainSeq.NORM_3))
+        ]
+        best_norm, best_seq = max(norm_scores, key=lambda item: item[0])
+        if sync_corr >= 0.75 and sync_corr >= best_norm:
+            candidates.append((sync_corr, pos, TrainSeq.SYNC))
+        elif best_norm >= 0.75:
+            candidates.append((best_norm, pos, best_seq))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    selected: list[tuple[int, TrainSeq]] = []
+    occupied: list[int] = []
+    for _, pos, seq in candidates:
+        if all(abs(pos - other) >= 510 for other in occupied):
+            occupied.append(pos)
+            selected.append((pos, seq))
+    selected.sort(key=lambda item: item[0])
+    return selected
+
+
 def _reference_extract(bits: np.ndarray) -> list[tuple[int, TrainSeq]]:
     bursts: list[tuple[int, TrainSeq]] = []
     idx = 0
@@ -117,15 +146,16 @@ class TestTrainingSequenceDetectionParity:
         bits = np.concatenate(chunks)
         assert find_bursts(bits) == _reference_extract(bits)
         decoder = TetraDecoder(auto_decrypt=False)
-        assert decoder._extract_bursts(bits) == _reference_extract(bits)
-        assert decoder._score_training_sequences(bits) == _reference_score(bits)
+        expected = _reference_candidates(bits)
+        assert decoder._extract_bursts(bits) == expected
+        assert decoder._score_training_sequences(bits) == len(expected)
 
     def test_random_score_matches_scalar_reference(self):
         rng = np.random.default_rng(42)
         decoder = TetraDecoder(auto_decrypt=False)
         for _ in range(5):
             bits = rng.integers(0, 2, size=1152).astype(np.uint8)
-            assert decoder._score_training_sequences(bits) == _reference_score(bits)
+            assert decoder._score_training_sequences(bits) == len(_reference_candidates(bits))
 
     def test_soft_bits_keep_scalar_behaviour(self):
         rng = np.random.default_rng(99)
@@ -190,17 +220,18 @@ class TestDemodulateParity:
             samples = samples / max_power
         symbols = []
         confidences = []
-        prev_sample = samples[0]
-        ideal_angles = np.array([np.pi / 4, 3 * np.pi / 4, -np.pi / 4, -3 * np.pi / 4])
-        for sample in samples[1:]:
-            diff = sample * np.conj(prev_sample)
-            phase_diff = np.arctan2(np.imag(diff), np.real(diff))
+        raw_diffs = [samples[i + 1] * np.conj(samples[i]) for i in range(len(samples) - 1)]
+        mean_rot = np.mean(np.array(raw_diffs) ** 4) if raw_diffs else 0.0
+        delta = np.angle(-mean_rot) / 4.0 if abs(mean_rot) > 1e-12 else 0.0
+        ideal_angles = np.array([np.pi / 4, -np.pi / 4, 3 * np.pi / 4, -3 * np.pi / 4])
+        for raw in raw_diffs:
+            diff = raw * np.exp(-1j * delta)
+            phase_diff = np.angle(diff)
             diffs = np.abs(np.angle(np.exp(1j * (phase_diff - ideal_angles))))
             closest_idx = int(np.argmin(diffs))
             symbols.append(closest_idx)
             conf = 1.0 - (diffs[closest_idx] / (np.pi / 4))
             confidences.append(float(np.clip(conf, 0.0, 1.0)))
-            prev_sample = sample
         return np.array(symbols, dtype=np.uint8), np.array(confidences, dtype=np.float32)
 
     def test_demodulate_matches_scalar_reference(self):
@@ -211,7 +242,7 @@ class TestDemodulateParity:
                 samples = (rng.standard_normal(400) + 1j * rng.standard_normal(400)).astype(np.complex64)
             else:
                 syms = rng.integers(0, 4, size=100)
-                angles = np.cumsum(np.array([np.pi / 4, 3 * np.pi / 4, -np.pi / 4, -3 * np.pi / 4])[syms])
+                angles = np.cumsum(np.array([np.pi / 4, -np.pi / 4, 3 * np.pi / 4, -3 * np.pi / 4])[syms])
                 samples = np.repeat(np.exp(1j * angles), 4).astype(np.complex64)
                 samples = samples + 0.05 * (rng.standard_normal(len(samples)) + 1j * rng.standard_normal(len(samples)))
             ref_symbols, ref_conf = self._scalar_demodulate(samples)

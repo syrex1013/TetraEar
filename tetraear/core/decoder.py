@@ -9,9 +9,32 @@ from typing import Optional
 
 from tetraear.core.crypto import TEADecryptor, TetraKeyManager
 from tetraear.core.protocol import TetraProtocolParser, TetraBurst, MacPDU, CallMetadata
-from tetraear.core.lower_mac import BlockType, LowerMacDecoder, TrainSeq, detect_training_sequence, find_bursts
+from tetraear.core.lower_mac import (
+    BlockType,
+    LowerMacDecoder,
+    N_BITS,
+    P_BITS,
+    Q_BITS,
+    TrainSeq,
+    Y_BITS,
+    detect_training_sequence,
+)
 
 logger = logging.getLogger(__name__)
+
+# Constant residual carrier phase offsets shift every symbol's phase by a
+# multiple of pi/2. In demodulated symbol space (see demodulate_dqpsk) the
+# +pi/2 rotation maps index 0 -> 1 -> 3 -> 2 -> 0; applying (s + r) % 4 is a
+# different permutation and does not correspond to a phase rotation.
+_PHASE_ROT = np.array(
+    [
+        [0, 1, 2, 3],
+        [1, 3, 0, 2],
+        [3, 2, 1, 0],
+        [2, 0, 3, 1],
+    ],
+    dtype=np.uint8,
+)
 
 
 class TetraDecoder:
@@ -909,20 +932,21 @@ class TetraDecoder:
         best_bits = None
         best_symbols = None
         best_score = -1
-        best_swap = False
         best_rotation = 0
 
+        # demodulate_dqpsk already outputs ETSI dibit order. Only the residual
+        # carrier offset modulo pi/2 remains ambiguous; the bit-swap hypothesis
+        # must not be searched because swap + rotation maps the N training
+        # sequence onto P and creates an equally scoring wrong hypothesis.
         for rotation in range(4):
-            rotated = (symbols + rotation) % 4
-            for swap_bits in (False, True):
-                bits, mapped_symbols = self.symbols_to_bits(rotated, swap_bits=swap_bits)
-                score = self._score_training_sequences(bits)
-                if score > best_score:
-                    best_score = score
-                    best_bits = bits
-                    best_symbols = mapped_symbols
-                    best_swap = swap_bits
-                    best_rotation = rotation
+            rotated = _PHASE_ROT[rotation][symbols]
+            bits, mapped_symbols = self.symbols_to_bits(rotated)
+            score = self._score_training_sequences(bits)
+            if score > best_score:
+                best_score = score
+                best_bits = bits
+                best_symbols = mapped_symbols
+                best_rotation = rotation
 
         if best_bits is None:
             return []
@@ -930,8 +954,8 @@ class TetraDecoder:
         bursts = self._extract_bursts(best_bits)
         soft_bits = None
         if confidences is not None and len(confidences) >= len(symbols):
-            rotated = (symbols + best_rotation) % 4
-            soft_bits = self._symbols_to_soft_bits(rotated, confidences, swap_bits=best_swap)
+            rotated = _PHASE_ROT[best_rotation][symbols]
+            soft_bits = self._symbols_to_soft_bits(rotated, confidences)
         frames: list[dict] = []
         frame_number = 0
 
@@ -1003,10 +1027,65 @@ class TetraDecoder:
         return frames
 
     def _score_training_sequences(self, bits: np.ndarray) -> int:
-        return len(find_bursts(bits, max_len=510 * 12))
+        return len(self._detect_burst_candidates(bits))
 
     def _extract_bursts(self, bits: np.ndarray) -> list[tuple[int, TrainSeq]]:
-        return find_bursts(bits)
+        return self._detect_burst_candidates(bits)
+
+    def _detect_burst_candidates(self, bits: np.ndarray) -> list[tuple[int, TrainSeq]]:
+        """Locate burst starts using the training sequences.
+
+        The synchronization training sequence (38 bits) contains a 22-bit
+        window that correlates strongly with the normal sequence N at 22 bits
+        before the burst start (Y[8:30] vs N ~ 0.82). A greedy left-to-right
+        scan therefore locks onto that phantom position and loses the real
+        synchronization burst. Instead score every symbol-aligned position and
+        greedily keep the highest-confidence non-overlapping candidates.
+        """
+        if len(bits) < self.FRAME_LENGTH:
+            return []
+        hard = (np.asarray(bits) != 0).astype(np.uint8)
+        starts = np.arange(0, len(hard) - self.FRAME_LENGTH + 1, 2)
+        if len(starts) == 0:
+            return []
+
+        def _window_scores(pattern: np.ndarray, offset: int) -> np.ndarray:
+            length = len(pattern)
+            idx = starts + offset
+            valid = idx + length <= len(hard)
+            out = np.zeros(len(starts), dtype=np.float64)
+            if not np.any(valid):
+                return out
+            windows = np.lib.stride_tricks.sliding_window_view(hard, length)
+            out[valid] = np.mean(windows[idx[valid]] == pattern, axis=1)
+            return out
+
+        sync_score = _window_scores(Y_BITS, 214)
+        norm_scores = np.vstack(
+            [_window_scores(pattern, 244) for pattern in (N_BITS, P_BITS, Q_BITS)]
+        )
+        best_norm_idx = np.argmax(norm_scores, axis=0)
+        best_norm_score = norm_scores[best_norm_idx, np.arange(len(starts))]
+        norm_types = (TrainSeq.NORM_1, TrainSeq.NORM_2, TrainSeq.NORM_3)
+
+        candidates: list[tuple[float, int, TrainSeq]] = []
+        for i, pos in enumerate(starts):
+            sync_c = float(sync_score[i])
+            norm_c = float(best_norm_score[i])
+            if sync_c >= 0.75 and sync_c >= norm_c:
+                candidates.append((sync_c, int(pos), TrainSeq.SYNC))
+            elif norm_c >= 0.75:
+                candidates.append((norm_c, int(pos), norm_types[int(best_norm_idx[i])]))
+
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        selected: list[tuple[int, TrainSeq]] = []
+        occupied: list[int] = []
+        for _, pos, ts in candidates:
+            if all(abs(pos - other) >= self.FRAME_LENGTH for other in occupied):
+                occupied.append(pos)
+                selected.append((pos, ts))
+        selected.sort(key=lambda item: item[0])
+        return selected
 
     def decode_frame(self, bits, start_pos, symbols=None, frame_number=0):
         """
