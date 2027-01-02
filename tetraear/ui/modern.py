@@ -182,7 +182,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QSizePolicy, QHeaderView, QDialog
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSize, QRect, QObject, QPointF
-from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QLinearGradient, QPen, QBrush, QPixmap, QImage, QPainterPath, QIcon, QPolygonF
+from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QPen, QBrush, QPixmap, QImage, QPainterPath, QIcon, QPolygonF
 
 import numpy as np
 import sounddevice as sd
@@ -1097,6 +1097,39 @@ class WaterfallWidget(QWidget):
         except Exception:
             pass
     
+    def _draw_trace_fill(self, painter, xs, ys, x, y, width, height):
+        """Fill the area under the spectrum trace with a subtle vertical gradient.
+
+        Builds the translucent area as an RGBA image (one numpy pass) instead of
+        a QPainterPath fill, which is orders of magnitude slower for large
+        polygons in the raster engine.
+        """
+        if width <= 0 or height <= 0 or len(xs) == 0:
+            return
+        try:
+            cols = np.clip(np.asarray(xs, dtype=np.float64) - x, 0, width - 1).astype(np.int32)
+            rows = np.clip(np.asarray(ys, dtype=np.float64) - y, 0, height).astype(np.int32)
+            # Topmost trace pixel per screen column; untouched columns stay empty.
+            y_top = np.full(width, height, dtype=np.int32)
+            valid = (cols >= 0) & (cols < width)
+            np.minimum.at(y_top, cols[valid], rows[valid])
+
+            row_idx = np.arange(height, dtype=np.int32)[:, None]
+            mask = row_idx >= y_top[None, :]
+
+            t = np.linspace(0.0, 1.0, height, dtype=np.float64)
+            alpha = np.where(mask, (50.0 - 40.0 * t)[:, None], 0.0)
+            rgba = np.zeros((height, width, 4), dtype=np.uint8)
+            rgba[:, :, 0] = 0
+            rgba[:, :, 1] = (100.0 - 50.0 * t)[:, None].astype(np.uint8)
+            rgba[:, :, 2] = (255.0 - 105.0 * t)[:, None].astype(np.uint8)
+            rgba[:, :, 3] = np.clip(alpha, 0, 255).astype(np.uint8)
+
+            img = QImage(rgba.tobytes(), width, height, width * 4, QImage.Format.Format_RGBA8888)
+            painter.drawImage(int(x), int(y), img)
+        except Exception:
+            pass
+
     def _draw_spectrum_analyzer(self, painter, x, y, width, height):
         """Draw spectrum analyzer (top section) - SDR# style."""
         # Background for spectrum - BLACK
@@ -1190,11 +1223,11 @@ class WaterfallWidget(QWidget):
                 path.lineTo(float(x + width), float(y + height))
                 path.closeSubpath()
 
-                # Fill with gradient (Blue to Transparent) - Subtle
-                gradient = QLinearGradient(x, y, x, y + height)
-                gradient.setColorAt(0, QColor(0, 100, 255, 50))  # Very transparent
-                gradient.setColorAt(1, QColor(0, 50, 150, 10))
-                painter.fillPath(path, gradient)
+                # Fill with gradient (Blue to Transparent) - Subtle.
+                # QPainter.fillPath() is extremely slow on large polygons (hundreds
+                # of ms for ~1000 vertices), so the translucent area is rendered
+                # once per paint as a small RGBA image instead.
+                self._draw_trace_fill(painter, xs, ys, x, y, width, height)
 
                 # Draw outline (White) - Thinner, crisper
                 pen = QPen(QColor(255, 255, 255), 1.0)
@@ -1806,6 +1839,28 @@ class ScannerDialog(QDialog):
         self.results_table.setItem(row, 2, status_item)
 
 
+_NON_VOICE_FRAME_TYPES = ("MAC-BROADCAST", "BBK", "SB1", "SB2")
+
+
+def is_voice_candidate_frame(frame: dict) -> bool:
+    """Only spend codec subprocess work (cdecoder+sdecoder) on plausible voice frames.
+
+    A frame qualifies when the lower MAC already produced codec input for a
+    traffic burst, or when it is a CRC-valid / voice-typed block. Noise-driven
+    false bursts without valid CRC are rejected here so they never spawn the
+    codec executables.
+    """
+    frame_type = str(frame.get("type_name") or frame.get("type") or "")
+    if frame_type in _NON_VOICE_FRAME_TYPES:
+        return False
+    return bool(
+        frame.get("codec_input") is not None
+        or frame.get("has_voice") is True
+        or frame_type.upper() in ("TCH", "MAC-FRAG")
+        or frame.get("crc_ok")
+    )
+
+
 class CaptureThread(QThread):
     """Thread for RTL-SDR capture - simplified to avoid parse errors."""
     
@@ -2144,9 +2199,7 @@ class CaptureThread(QThread):
                                             pdu_type = str(mac_pdu.get('type', ''))
                                             is_encrypted = frame.get('encrypted', False)
                                             
-                                            # Voice candidates: attempt on any non-broadcast burst.
-                                            # Some traffic bursts are misclassified without full FEC decode.
-                                            is_voice_candidate = frame.get('type_name') != 'MAC-BROADCAST'
+                                            is_voice_candidate = is_voice_candidate_frame(frame)
                                             
                                             if is_voice_candidate:
                                                 # Extract raw bits from the frame

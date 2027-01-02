@@ -131,6 +131,7 @@ class SignalProcessor:
             Demodulated symbols (0-3 mapping to bit pairs)
         """
         if len(samples) < 2:
+            self.symbol_confidence = np.array([], dtype=np.float32)
             return np.array([], dtype=np.uint8)
         
         # Normalize samples to prevent overflow
@@ -140,46 +141,27 @@ class SignalProcessor:
             samples = samples / max_power
         
         # Differential detection: phase difference between consecutive symbols
-        symbols = []
-        confidences = []
-        prev_sample = samples[0]
+        diff = samples[1:] * np.conj(samples[:-1])
+        phase_diff = np.arctan2(np.imag(diff), np.real(diff))
         
         # TETRA π/4-DQPSK uses 8 constellation points at multiples of π/4
         # Phase transitions are: ±π/4, ±3π/4
-        for sample in samples[1:]:
-            # Calculate differential phase: Δφ = arg(sample * conj(prev_sample))
-            diff = sample * np.conj(prev_sample)
-            phase_diff = np.angle(diff)
-            
-            # Normalize phase to [-π, π]
-            phase_diff = np.arctan2(np.imag(diff), np.real(diff))
-            
-            # Map phase difference to TETRA symbol according to spec
-            # Quantize to nearest valid phase transition
-            # Valid transitions: -3π/4, -π/4, +π/4, +3π/4
-            # Mapping to bits (MSB, LSB) for symbols_to_bits (val >> 1, val & 1):
-            # +π/4  -> Bits (0,0) -> Symbol 0
-            # +3π/4 -> Bits (0,1) -> Symbol 1
-            # -π/4  -> Bits (1,0) -> Symbol 2
-            # -3π/4 -> Bits (1,1) -> Symbol 3
-            
-            # Ideal phase transitions (π/4-DQPSK)
-            ideal_angles = np.array([np.pi/4, 3*np.pi/4, -np.pi/4, -3*np.pi/4])
-            # Normalize diff to [-pi, pi]
-            diffs = np.abs(np.angle(np.exp(1j * (phase_diff - ideal_angles))))
-            closest_idx = int(np.argmin(diffs))
-            symbol = [0, 1, 2, 3][closest_idx]
+        # Mapping to bits (MSB, LSB) for symbols_to_bits (val >> 1, val & 1):
+        # +π/4  -> Bits (0,0) -> Symbol 0
+        # +3π/4 -> Bits (0,1) -> Symbol 1
+        # -π/4  -> Bits (1,0) -> Symbol 2
+        # -3π/4 -> Bits (1,1) -> Symbol 3
+        ideal_angles = np.array([np.pi/4, 3*np.pi/4, -np.pi/4, -3*np.pi/4])
+        diffs = np.abs(np.angle(np.exp(1j * (phase_diff[:, None] - ideal_angles[None, :]))))
+        closest_idx = np.argmin(diffs, axis=1)
+        symbols = closest_idx.astype(np.uint8)
 
-            # Confidence: 1.0 when exactly on symbol, 0 at decision boundary
-            conf = 1.0 - (diffs[closest_idx] / (np.pi / 4))
-            conf = float(np.clip(conf, 0.0, 1.0))
-            
-            symbols.append(symbol)
-            confidences.append(conf)
-            prev_sample = sample
+        # Confidence: 1.0 when exactly on symbol, 0 at decision boundary
+        best_diff = diffs[np.arange(len(closest_idx)), closest_idx]
+        confidences = np.clip(1.0 - (best_diff / (np.pi / 4)), 0.0, 1.0)
         
-        self.symbol_confidence = np.array(confidences, dtype=np.float32)
-        return np.array(symbols, dtype=np.uint8)
+        self.symbol_confidence = np.asarray(confidences, dtype=np.float32)
+        return symbols
     
     def extract_symbols(self, samples, sample_rate=None):
         """

@@ -9,7 +9,7 @@ from typing import Optional
 
 from tetraear.core.crypto import TEADecryptor, TetraKeyManager
 from tetraear.core.protocol import TetraProtocolParser, TetraBurst, MacPDU, CallMetadata
-from tetraear.core.lower_mac import BlockType, LowerMacDecoder, TrainSeq, detect_training_sequence
+from tetraear.core.lower_mac import BlockType, LowerMacDecoder, TrainSeq, detect_training_sequence, find_bursts
 
 logger = logging.getLogger(__name__)
 
@@ -139,73 +139,60 @@ class TetraDecoder:
         
         logger.info(f"Loaded {len(self.user_keys)} user-provided encryption keys")
         
+    def _map_symbols(self, symbols) -> np.ndarray:
+        """Map demodulated symbols to 0-3 (QPSK) symbol values."""
+        arr = np.asarray(symbols)
+        if arr.size == 0:
+            return np.zeros(0, dtype=np.uint8)
+        is_dqpsk = int(np.max(arr)) <= 3
+        if is_dqpsk:
+            return (arr.astype(np.int64) & 0x3).astype(np.uint8)
+        mapped = np.zeros(arr.shape, dtype=np.uint8)
+        mapped[np.isin(arr, (0, 1, 2))] = 0
+        mapped[np.isin(arr, (3, 4))] = 1
+        mapped[np.isin(arr, (5,))] = 3
+        mapped[np.isin(arr, (6, 7))] = 2
+        return mapped
+
     def symbols_to_bits(self, symbols, *, swap_bits: bool = False):
         """
         Convert demodulated symbols to bits (2 bits per symbol).
         Handles both 0-7 (8-PSK) and 0-3 (π/4-DQPSK) input formats.
         """
-        bits = []
-        mapped_symbols = []
-        
-        # Check if symbols are already in 0-3 format (π/4-DQPSK)
-        max_symbol = np.max(symbols) if len(symbols) > 0 else 0
-        is_dqpsk = max_symbol <= 3
-        
-        for s in symbols:
-            if is_dqpsk:
-                # Already in 0-3 format (π/4-DQPSK) - pass through
-                # Symbols 0-3 directly represent the bit pairs
-                val = int(s) & 0x3  # Ensure it's in range 0-3
-            else:
-                # Map 0-7 (8-PSK) to 0-3 (QPSK)
-                # Handle neighbors for noise tolerance
-                if s in [0, 1, 2]: val = 0   # 00
-                elif s in [3, 4]: val = 1    # 01
-                elif s in [5]: val = 3       # 11
-                elif s in [6, 7]: val = 2    # 10
-                else: val = 0
-            
-            mapped_symbols.append(val)
-            if swap_bits:
-                bits.extend([val & 1, val >> 1])
-            else:
-                bits.extend([val >> 1, val & 1])
-            
-        return np.array(bits), np.array(mapped_symbols)
+        mapped = self._map_symbols(symbols)
+        bits = np.empty(mapped.size * 2, dtype=np.uint8)
+        if swap_bits:
+            bits[0::2] = mapped & 1
+            bits[1::2] = mapped >> 1
+        else:
+            bits[0::2] = mapped >> 1
+            bits[1::2] = mapped & 1
+        return bits, mapped
 
     def _symbols_to_soft_bits(self, symbols: np.ndarray, confidences: np.ndarray, *, swap_bits: bool = False) -> np.ndarray:
         """Convert symbols + confidence into soft bits."""
-        soft_bits: list[int] = []
-        max_symbol = np.max(symbols) if len(symbols) > 0 else 0
-        is_dqpsk = max_symbol <= 3
-
-        for idx, s in enumerate(symbols):
-            conf = float(confidences[idx]) if confidences is not None and idx < len(confidences) else 1.0
-            conf = max(0.0, min(conf, 1.0))
-            soft = int(1 + 126 * conf)
-            if is_dqpsk:
-                val = int(s) & 0x3
-            else:
-                if s in [0, 1, 2]:
-                    val = 0
-                elif s in [3, 4]:
-                    val = 1
-                elif s in [5]:
-                    val = 3
-                elif s in [6, 7]:
-                    val = 2
-                else:
-                    val = 0
-            if swap_bits:
-                bit0 = val & 1
-                bit1 = val >> 1
-            else:
-                bit0 = val >> 1
-                bit1 = val & 1
-            soft_bits.append(soft if bit0 == 0 else -soft)
-            soft_bits.append(soft if bit1 == 0 else -soft)
-
-        return np.array(soft_bits, dtype=np.int16)
+        mapped = self._map_symbols(symbols)
+        n = mapped.size
+        if confidences is not None and len(confidences) >= n:
+            conf = np.asarray(confidences[:n], dtype=np.float64)
+        elif confidences is not None and len(confidences) > 0:
+            conf = np.ones(n, dtype=np.float64)
+            k = len(confidences)
+            conf[:k] = np.asarray(confidences, dtype=np.float64)
+        else:
+            conf = np.ones(n, dtype=np.float64)
+        conf = np.clip(conf, 0.0, 1.0)
+        soft = (1 + 126 * conf).astype(np.int16)
+        if swap_bits:
+            bit0 = mapped & 1
+            bit1 = mapped >> 1
+        else:
+            bit0 = mapped >> 1
+            bit1 = mapped & 1
+        soft_bits = np.empty(n * 2, dtype=np.int16)
+        soft_bits[0::2] = np.where(bit0 == 0, soft, -soft)
+        soft_bits[1::2] = np.where(bit1 == 0, soft, -soft)
+        return soft_bits
     
     def find_sync(self, bits, threshold=0.85, return_max_corr=False):
         """
@@ -1016,29 +1003,10 @@ class TetraDecoder:
         return frames
 
     def _score_training_sequences(self, bits: np.ndarray) -> int:
-        matches = 0
-        idx = 0
-        max_len = min(len(bits), 510 * 12)
-        while idx + 510 <= max_len:
-            ts, corr = detect_training_sequence(bits, idx)
-            if ts != TrainSeq.UNKNOWN and corr >= 0.75:
-                matches += 1
-                idx += 510
-            else:
-                idx += 2
-        return matches
+        return len(find_bursts(bits, max_len=510 * 12))
 
     def _extract_bursts(self, bits: np.ndarray) -> list[tuple[int, TrainSeq]]:
-        bursts: list[tuple[int, TrainSeq]] = []
-        idx = 0
-        while idx + 510 <= len(bits):
-            ts, corr = detect_training_sequence(bits, idx)
-            if ts != TrainSeq.UNKNOWN and corr >= 0.75:
-                bursts.append((idx, ts))
-                idx += 510
-            else:
-                idx += 2
-        return bursts
+        return find_bursts(bits)
 
     def decode_frame(self, bits, start_pos, symbols=None, frame_number=0):
         """
