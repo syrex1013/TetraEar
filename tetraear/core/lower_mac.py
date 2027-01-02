@@ -477,6 +477,12 @@ class LowerMacDecoder:
                     "colour_code": colour,
                     "mcc": mcc,
                     "mnc": mnc,
+                    # TDMA time carried by the BSCH (SB1): needed for TEA IVs
+                    "tdma": {
+                        "tn": bits_to_uint(sb1.type1_bits, 10, 2) + 1,
+                        "fn": bits_to_uint(sb1.type1_bits, 12, 5),
+                        "mn": bits_to_uint(sb1.type1_bits, 17, 6),
+                    },
                 }
 
             bbk_bits = bits[SB_BBK_OFFSET : SB_BBK_OFFSET + SB_BBK_BITS]

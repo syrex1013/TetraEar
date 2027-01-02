@@ -4,6 +4,12 @@ TETRA Encryption/Decryption Module
 This module implements TETRA Encryption Algorithm (TEA) variants for decrypting
 encrypted TETRA frames. Supports TEA1, TEA2, TEA3, and TEA4 algorithms.
 
+TEA1 is a keystream generator whose keystream is XORed with the type-1 bits of
+a timeslot, keyed by the frame's TDMA time (hyperframe/multiframe/frame/slot).
+The 80-bit TEA1 key is compressed to a 32-bit key register (CVE-2022-24402), so
+a 4-byte reduced key can also be supplied directly (for example the output of
+``tetraear.core.tea1_crack``).
+
 Classes:
     TEADecryptor: Decrypts data using TEA algorithms
     TetraKeyManager: Manages encryption keys for TETRA decryption
@@ -12,12 +18,19 @@ Example:
     >>> from tetraear.core.crypto import TEADecryptor, TetraKeyManager
     >>> key = bytes.fromhex('00112233445566778899')
     >>> decryptor = TEADecryptor(key, algorithm='TEA1')
-    >>> decrypted = decryptor.decrypt_block(encrypted_block)
+    >>> decrypted = decryptor.decrypt_tea1_frame(data, hn=110, mn=30, fn=6, tn=1)
 """
 
 import struct
 import logging
 from typing import Optional, Dict
+
+from tetraear.core.tea1_crack import (
+    TEA1Cipher,
+    init_key_register,
+    keystream_bytes,
+    build_iv,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +59,9 @@ class TEADecryptor:
         'TEA3': 128,  # 128 bits (16 bytes)
         'TEA4': 128   # 128 bits (16 bytes)
     }
+
+    # TEA1 also accepts the 32-bit reduced key register (4 bytes)
+    TEA1_REDUCED_LENGTH = 4
     
     def __init__(self, key: bytes, algorithm: str = 'TEA1'):
         """
@@ -78,52 +94,58 @@ class TEADecryptor:
         expected_length = self.KEY_LENGTHS.get(self.algorithm)
         if expected_length is None:
             raise ValueError(f"Unknown algorithm: {self.algorithm}")
-        
+
+        if self.algorithm == 'TEA1' and len(self.key) == self.TEA1_REDUCED_LENGTH:
+            return
+
         if len(self.key) * 8 != expected_length:
             raise ValueError(
                 f"Key length mismatch for {self.algorithm}: "
                 f"expected {expected_length} bits, got {len(self.key) * 8} bits"
             )
-    
+
+    @property
+    def tea1_short_key(self) -> int:
+        """Return the 32-bit TEA1 key register for the configured key."""
+        return TEA1Cipher(self.key).short_key
+
+    def decrypt_tea1_frame(self, data: bytes, *, hn: int = 0, mn: int = 1, fn: int = 1,
+                           tn: int = 1, direction: int = 0, bit_offset: int = 0) -> bytes:
+        """Decrypt TEA1 keystream-encrypted data for a TETRA TDMA frame.
+
+        Args:
+            data: Ciphertext bytes (type-1 bits packed MSB first)
+            hn, mn, fn, tn, direction: TETRA TDMA time of the frame
+            bit_offset: Keystream bit offset (e.g. 216 for the second half slot)
+        """
+        if self.algorithm != 'TEA1':
+            raise ValueError("decrypt_tea1_frame is only valid for TEA1")
+        cipher = TEA1Cipher(self.key)
+        start_byte = bit_offset // 8
+        needed = (bit_offset % 8 + len(data) * 8 + 7) // 8
+        ks = cipher.keystream(hn, mn, fn, tn, direction, start_byte + needed)
+        ks = ks[start_byte:start_byte + len(data)]
+        shift = bit_offset % 8
+        if shift == 0:
+            return bytes(a ^ b for a, b in zip(data, ks))
+        out = bytearray(len(data))
+        ext = ks + b'\x00'
+        for idx in range(len(data)):
+            out[idx] = data[idx] ^ (((ext[idx] << shift) | (ext[idx + 1] >> (8 - shift))) & 0xFF)
+        return bytes(out)
+
     def _tea1_decrypt_block(self, block: bytes) -> bytes:
         """
-        Decrypt a block using TEA1 (80-bit key).
-        
-        TEA1 uses a simplified TEA-like algorithm with 80-bit keys.
-        Note: Actual TEA1 implementation details are proprietary.
-        
-        Args:
-            block: 64-bit encrypted block (8 bytes)
-        
-        Returns:
-            Decrypted block (8 bytes)
-        
-        Raises:
-            ValueError: If block size is not 8 bytes
+        Decrypt an 8-byte block with the TEA1 keystream (frame IV = 0).
+
+        TEA1 is a keystream generator keyed by the TDMA frame time. Use
+        ``decrypt_tea1_frame`` for real traffic where the frame numbers are
+        known; this block helper keeps the generic TEA interface working.
         """
         if len(block) != 8:
             raise ValueError("TEA1 block must be 8 bytes")
-        
-        # Extract key components (80-bit key = 10 bytes)
-        key_words = []
-        for i in range(0, 10, 2):
-            key_words.append(struct.unpack('>H', self.key[i:i+2])[0])
-        
-        # Extract block as two 32-bit words
-        v0, v1 = struct.unpack('>II', block)
-        
-        # TEA1 decryption (simplified - actual TEA1 is proprietary)
-        delta = 0x9e3779b9
-        sum_val = delta * 32
-        
-        for _ in range(32):
-            v1 -= ((v0 << 4) ^ (v0 >> 5) ^ sum_val) + v0 ^ (key_words[(sum_val >> 11) & 3] + sum_val)
-            v1 &= 0xFFFFFFFF
-            sum_val -= delta
-            v0 -= ((v1 << 4) ^ (v1 >> 5) ^ sum_val) + v1 ^ (key_words[sum_val & 3] + sum_val)
-            v0 &= 0xFFFFFFFF
-        
-        return struct.pack('>II', v0, v1)
+        ks = keystream_bytes(self.tea1_short_key, build_iv(0, 1, 1, 1, 0), len(block))
+        return bytes(a ^ b for a, b in zip(block, ks))
     
     def _tea2_decrypt_block(self, block: bytes) -> bytes:
         """
@@ -243,6 +265,17 @@ class TEADecryptor:
         """
         if len(data) % 8 != 0:
             raise ValueError("Data length must be multiple of 8 bytes")
+
+        if self.algorithm == 'TEA1':
+            # TEA1 is a keystream cipher: `iv` is the optional 32-bit frame IV
+            if iv is not None and len(iv) % 8 != 0:
+                raise ValueError("IV must be 8 bytes")
+            short_iv = 0
+            if iv is not None:
+                short_iv = int.from_bytes(iv[-4:], 'big')
+            ks = keystream_bytes(self.tea1_short_key, short_iv, len(data))
+            return bytes(a ^ b for a, b in zip(data, ks))
+
         
         if iv is None:
             # ECB mode

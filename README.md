@@ -27,7 +27,8 @@
 ### 🔐 **Encryption Support**
 - **Auto-Detection**: Identifies TEA1/TEA2/TEA3/TEA4 encryption
 - **Smart Decryption**: Automatic bruteforce with common/weak keys
-- **Key Management**: Load custom keys from file
+- **Key Management**: Load custom keys from file (80-bit, 128-bit, or reduced 32-bit TEA1 keys)
+- **TEA1 Key Recovery**: Recover the 32-bit reduced TEA1 key using CVE-2022-24402 (TETRA:BURST)
 - **Validation**: CRC checking and plaintext verification
 
 ### 📊 **Data Analysis**
@@ -151,10 +152,91 @@ Click the **⚙️ Settings** button to access:
    ```
    # TEA1 Keys (80-bit, 10 bytes)
    00:11:22:33:44:55:66:77:88:99
-   
+
+   # TEA1 reduced keys (32-bit register, 4 bytes, e.g. from the key recovery tool)
+   00000111
+
    # TEA2 Keys (128-bit, 16 bytes)
    00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF
    ```
+
+### 🔓 TEA1 Key Recovery (CVE-2022-24402 / TETRA:BURST)
+
+> ⚠️ **Legal notice**: this feature implements the public TETRA:BURST weakness
+> (Meijer et al., USENIX Security 2023, CVE-2022-24402) for research, education
+> and interoperability testing **only**, on networks you own or are explicitly
+> authorised to test. Intercepting or decrypting communications you are not
+> authorised to access is illegal in most jurisdictions. You are responsible for
+> how you use it.
+
+**Why it works**: TEA1 accepts an 80-bit key but its initialisation function
+(`tea1_init_key_register`) compresses it into a single 32-bit register before
+the keystream is generated. The effective key space is therefore only 2^32.
+TEA1 is a keystream generator XORed with the type-1 bits of a timeslot, keyed by
+the frame's TDMA time (hyperframe/multiframe/frame/timeslot/direction). Knowing
+a short plaintext prefix (or two frames whose plaintext prefix is identical,
+e.g. consecutive voice frames of the same speaker) is enough to brute-force the
+32-bit key register.
+
+**In the GUI**:
+1. Click **🔓 Recover TEA1 key (CVE-2022-24402)** in the main window.
+2. Captured encrypted frames are listed (or load a `tetraear_frames_*.jsonl`
+   log with **Load from JSONL log…**, or type TDMA time + ciphertext bytes
+   from another tool such as `telive`/`teatime`).
+3. *Two frames* mode: select 2 candidate frames with the same plaintext prefix
+   (use **Select suggested pair** for consecutive frames on the same slot).
+   Select 3+ frames to confirm the key automatically (4-byte matches have on
+   average one false positive). *Known keystream* mode: provide
+   `ciphertext XOR known plaintext` (5+ bytes recommended).
+4. **Start recovery** runs in a background thread using all CPU cores; progress
+   and speed are displayed and the search can be stopped at any time.
+5. **Add recovered key to loaded keys** registers the 32-bit reduced key for
+   decryption.
+
+**From the command line / scripts**:
+```bash
+# Two frames (teatime-compatible argument order: HN MN FN TN DIR CT)
+python -m tetraear.core.tea1_crack crack 110 30 6 1 0 151ef027 110 30 7 1 0 4d00159e
+# Known keystream prefix
+python -m tetraear.core.tea1_crack known 110 30 6 1 0 151ef027 0BE7FE9AE1EA459F
+# Check a candidate key
+python -m tetraear.core.tea1_crack verify 110 30 6 1 0 151ef027 00000111
+```
+```python
+from tetraear.core.tea1_crack import TEA1Frame, crack_two_frames, keystream_bytes, build_iv
+
+frame1 = TEA1Frame.from_hex(110, 30, 6, 1, 0, "151ef027")
+frame2 = TEA1Frame.from_hex(110, 30, 7, 1, 0, "4d00159e")
+result = crack_two_frames(frame1, frame2)          # 32-bit reduced key
+print(result.key_hex)                              # e.g. 00000111
+print(keystream_bytes(result.key, build_iv(110, 30, 6, 1, 0), 16).hex())
+```
+
+**Performance** (measured on an Intel Core i7-10700K, 16 threads, native C
+engine auto-compiled with gcc and loaded via ctypes):
+- Two-frame search, full 2^32 key space: about 35 s (~120 Mkeys/s)
+- Known-keystream search, full 2^32 key space: about 90 s (~43 Mkeys/s)
+- Pure Python fallback works only for small key ranges/tests (no gcc).
+- A GPU implementation (OpenCL) is required for much faster searches;
+  `bbaranoff/tea1-cracker` is a reference.
+
+**Limitations**:
+- Only the 32-bit reduced key register is recovered (that is all TEA1 uses).
+  Any 80-bit key that compresses to that register is equivalent; the original
+  80-bit key cannot be derived from it.
+- The TDMA frame time (HN/MN/FN/TN) of the encrypted bursts is needed. TetraEar
+  derives it from decoded BSCH (SB1) bursts; TDMA time is unknown when no sync
+  burst has been decoded recently.
+- A 4-byte known-plaintext / two-frame match is not unique (about one false
+  positive on average): confirm the key with additional frames or more known
+  bytes.
+- Decoding of encrypted voice with the recovered key is only useful where the
+  TETRA traffic channel layer is handled; TEA1 does not decrypt TEA2/3/4.
+
+References:
+- MidnightBlueLabs/TETRA_crypto (`tea1.c`, `tea1_init_key_register`) — Apache-2.0
+- sq5bpf/teatime — two-frame TEA1 short-key recovery
+- bbaranoff/tea1-cracker — OpenCL known-keystream brute-force
 
 ---
 

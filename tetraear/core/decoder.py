@@ -5,11 +5,14 @@ TETRA frame decoder module.
 import numpy as np
 from bitstring import BitArray
 import logging
+import threading
+from collections import deque
 from typing import Optional
 
 from tetraear.core.crypto import TEADecryptor, TetraKeyManager
 from tetraear.core.protocol import TetraProtocolParser, TetraBurst, MacPDU, CallMetadata
 from tetraear.core.lower_mac import BlockType, LowerMacDecoder, TrainSeq, detect_training_sequence
+from tetraear.core.tea1_crack import TEA1Frame, TdmaClock, TdmaTime
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,15 @@ class TetraDecoder:
         self.protocol_parser = TetraProtocolParser()  # Add protocol parser
         self.lower_mac = LowerMacDecoder()
         self._setup_common_keys()
+
+        # TEA1 key recovery (CVE-2022-24402): TDMA time tracking and candidate frames
+        self.tdma_clock = TdmaClock()
+        self._symbol_offset = 0
+        self._tdma_refs: deque[tuple[int, TdmaTime]] = deque(maxlen=6)
+        self._max_tdma_ref_slots = 60
+        self.tea1_candidates: list[TEA1Frame] = []
+        self._tea1_candidates_lock = threading.Lock()
+        self.max_tea1_candidates = 128
     
     def _setup_common_keys(self):
         """Setup common/known TETRA keys for auto-decryption (OpenEar style)."""
@@ -117,8 +129,12 @@ class TetraDecoder:
                 key_bytes = bytes.fromhex(key_str)
                 
                 # Determine encryption type based on key length.
-                # TEA1 uses 80-bit keys (10 bytes); TEA2/TEA3/TEA4 are 128-bit (16 bytes).
+                # TEA1 uses 80-bit keys (10 bytes) or the 32-bit reduced key
+                # register recovered by the CVE-2022-24402 attack (4 bytes);
+                # TEA2/TEA3/TEA4 are 128-bit (16 bytes).
                 if len(key_bytes) == 10:
+                    self.user_keys.append(('TEA1', key_bytes))
+                elif len(key_bytes) == 4:
                     self.user_keys.append(('TEA1', key_bytes))
                 elif len(key_bytes) == 16:
                     # Try the same 128-bit key across TEA2/TEA3/TEA4 (practical bruteforce).
@@ -138,6 +154,73 @@ class TetraDecoder:
                 logger.error(f"Failed to parse key '{key_str}': {e}")
         
         logger.info(f"Loaded {len(self.user_keys)} user-provided encryption keys")
+
+    # ------------------------------------------------------------------
+    # TEA1 key recovery support (TDMA time + encrypted frame candidates)
+    # ------------------------------------------------------------------
+
+    def reset_tdma_clock(self) -> None:
+        """Drop TDMA time references (call when the signal is lost/changed)."""
+        self.tdma_clock = TdmaClock()
+        self._tdma_refs.clear()
+
+    def get_tea1_candidates(self) -> list[TEA1Frame]:
+        """Return encrypted frame candidates collected for TEA1 key recovery."""
+        with self._tea1_candidates_lock:
+            return list(self.tea1_candidates)
+
+    def clear_tea1_candidates(self) -> None:
+        with self._tea1_candidates_lock:
+            self.tea1_candidates.clear()
+
+    def _record_tdma_ref(self, abs_symbol: int, tdma_info: dict) -> None:
+        try:
+            tn = int(tdma_info.get("tn", 0))
+            fn = int(tdma_info.get("fn", 0))
+            mn = int(tdma_info.get("mn", 0))
+        except (TypeError, ValueError):
+            return
+        if not (1 <= tn <= 4 and 1 <= fn <= 18 and 1 <= mn <= 60):
+            return
+        ref = TdmaTime(hn=self.tdma_clock.hn, mn=mn, fn=fn, tn=tn, direction=0)
+        self.tdma_clock.set_from_bsch(tn, fn, mn)
+        self._tdma_refs.append((abs_symbol, ref))
+
+    def _resolve_tdma(self, abs_symbol: int) -> Optional[TdmaTime]:
+        """Estimate the TDMA time of a burst from the nearest BSCH reference."""
+        ref = None
+        for ref_symbol, ref_time in reversed(self._tdma_refs):
+            if abs(abs_symbol - ref_symbol) <= self._max_tdma_ref_slots * 255:
+                ref = (ref_symbol, ref_time)
+                break
+        if ref is None:
+            return None
+        ref_symbol, ref_time = ref
+        delta_slots = int(round((abs_symbol - ref_symbol) / 255.0))
+        clock = TdmaClock()
+        clock.hn, clock.mn, clock.fn, clock.tn, clock.valid = (
+            ref_time.hn, ref_time.mn, ref_time.fn, ref_time.tn, True
+        )
+        clock.advance_slots(delta_slots)
+        return clock.time(direction=ref_time.direction)
+
+    def _maybe_record_tea1_candidate(self, frame_data: dict, block, tdma: TdmaTime) -> None:
+        """Store the start of the encrypted type-1 payload of a traffic block."""
+        if block.type1_bits is None or len(block.type1_bits) < 32:
+            return
+        if not block.is_traffic and not frame_data.get("encrypted"):
+            return
+        try:
+            candidate = TEA1Frame.from_bits(tdma, block.type1_bits, nbits=32, source="live")
+        except ValueError:
+            return
+        frame_data["tea1_ciphertext_hex"] = candidate.hex_ciphertext()
+        with self._tea1_candidates_lock:
+            if len(self.tea1_candidates) >= self.max_tea1_candidates:
+                return
+            if any(existing.short_iv == candidate.short_iv for existing in self.tea1_candidates):
+                return
+            self.tea1_candidates.append(candidate)
         
     def symbols_to_bits(self, symbols, *, swap_bits: bool = False):
         """
@@ -947,16 +1030,23 @@ class TetraDecoder:
             soft_bits = self._symbols_to_soft_bits(rotated, confidences, swap_bits=best_swap)
         frames: list[dict] = []
         frame_number = 0
+        buffer_symbol_offset = self._symbol_offset
+        self._symbol_offset += len(symbols)
 
         for start_pos, train_seq in bursts:
             burst_bits = best_bits[start_pos : start_pos + 510]
             if soft_bits is not None and len(soft_bits) >= start_pos + 510:
                 burst_bits = soft_bits[start_pos : start_pos + 510]
+            burst_symbol = buffer_symbol_offset + start_pos // 2
             blocks = self.lower_mac.decode_burst(burst_bits, train_seq)
             if self.lower_mac.mcc is not None:
                 self.protocol_parser.mcc = self.lower_mac.mcc
             if self.lower_mac.mnc is not None:
                 self.protocol_parser.mnc = self.lower_mac.mnc
+            for block in blocks:
+                if block.extra and isinstance(block.extra.get("tdma"), dict):
+                    self._record_tdma_ref(burst_symbol, block.extra["tdma"])
+            tdma = self._resolve_tdma(burst_symbol)
 
             for block in blocks:
                 frame_data = {
@@ -969,6 +1059,9 @@ class TetraDecoder:
                     "additional_info": {},
                 }
                 frame_number += 1
+
+                if tdma is not None:
+                    frame_data["tdma"] = tdma.to_dict()
 
                 if block.type1_bits is not None:
                     frame_data["bits"] = block.type1_bits.tolist()
@@ -1010,6 +1103,9 @@ class TetraDecoder:
                                 "mcc": call_meta.mcc,
                                 "mnc": call_meta.mnc,
                             }
+
+                if tdma is not None:
+                    self._maybe_record_tea1_candidate(frame_data, block, tdma)
 
                 frames.append(frame_data)
 
