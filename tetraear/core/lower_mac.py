@@ -344,6 +344,19 @@ def viterbi_decode_tch(type3dp: np.ndarray, sym_count: int) -> np.ndarray:
     return _viterbi_decode(CONV_TCH_NEXT_STATE, CONV_TCH_NEXT_OUTPUT, soft, sym_count, [2, 1, 0])
 
 
+_TS_TRAINSEQ_BY_CODE = (
+    TrainSeq.UNKNOWN,
+    TrainSeq.SYNC,
+    TrainSeq.NORM_1,
+    TrainSeq.NORM_2,
+    TrainSeq.NORM_3,
+)
+_SYNC_OFFSET = 214
+_NORM_OFFSET = 244
+_BURST_BITS = 510
+_BURST_MIN_CORR = 0.75
+
+
 def detect_training_sequence(bits: np.ndarray, start: int = 0) -> tuple[TrainSeq, float]:
     """Detect training sequence type in a burst."""
     if len(bits) < start + 510:
@@ -368,6 +381,87 @@ def detect_training_sequence(bits: np.ndarray, start: int = 0) -> tuple[TrainSeq
             return TrainSeq.NORM_2, p_corr
         return TrainSeq.NORM_3, q_corr
     return TrainSeq.UNKNOWN, max(sync_corr, best_norm)
+
+
+def detect_training_sequences(
+    bits: np.ndarray,
+    stride: int = 2,
+    max_len: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorised training-sequence detection over every `stride` positions.
+
+    Computes the same classification as `detect_training_sequence()` for all
+    candidate start offsets ``0, stride, 2*stride, ...`` with
+    ``start + 510 <= min(len(bits), max_len)`` in a single pass over the bits.
+
+    Returns ``(codes, corrs)`` where codes index `_TS_TRAINSEQ_BY_CODE`
+    (0=UNKNOWN, 1=SYNC, 2=NORM_1, 3=NORM_2, 4=NORM_3) and corrs holds the
+    matched correlation for each candidate start.
+    """
+    empty_codes = np.zeros(0, dtype=np.uint8)
+    empty_corrs = np.zeros(0, dtype=np.float64)
+    if bits is None or len(bits) < _BURST_BITS:
+        return empty_codes, empty_corrs
+
+    bits = np.asarray(bits)
+    limit = len(bits) if max_len is None else min(len(bits), max_len)
+    if limit < _BURST_BITS:
+        return empty_codes, empty_corrs
+
+    starts = np.arange(0, limit - _BURST_BITS + 1, stride)
+    sync_len = len(Y_BITS)
+    norm_len = len(N_BITS)
+
+    sync_windows = np.lib.stride_tricks.sliding_window_view(bits, sync_len)
+    norm_windows = np.lib.stride_tricks.sliding_window_view(bits, norm_len)
+    sync_corr = (sync_windows[starts + _SYNC_OFFSET] == Y_BITS).sum(axis=1) / sync_len
+    norm_slice = norm_windows[starts + _NORM_OFFSET]
+    n_corr = (norm_slice == N_BITS).sum(axis=1) / norm_len
+    p_corr = (norm_slice == P_BITS).sum(axis=1) / norm_len
+    q_corr = (norm_slice == Q_BITS).sum(axis=1) / norm_len
+
+    best_norm = np.maximum(np.maximum(n_corr, p_corr), q_corr)
+    codes = np.zeros(len(starts), dtype=np.uint8)
+    corrs = np.maximum(sync_corr, best_norm)
+
+    is_sync = (sync_corr >= 0.75) & (sync_corr >= best_norm)
+    codes[is_sync] = 1
+    corrs[is_sync] = sync_corr[is_sync]
+
+    norm_ok = (~is_sync) & (best_norm >= 0.8)
+    norm_1 = norm_ok & (n_corr >= p_corr) & (n_corr >= q_corr)
+    norm_2 = norm_ok & ~norm_1 & (p_corr >= q_corr)
+    norm_3 = norm_ok & ~norm_1 & ~norm_2
+    codes[norm_1] = 2
+    corrs[norm_1] = n_corr[norm_1]
+    codes[norm_2] = 3
+    corrs[norm_2] = p_corr[norm_2]
+    codes[norm_3] = 4
+    corrs[norm_3] = q_corr[norm_3]
+
+    return codes, corrs
+
+
+def find_bursts(
+    bits: np.ndarray,
+    max_len: Optional[int] = None,
+) -> list[tuple[int, TrainSeq]]:
+    """Greedy burst scan matching the historical detect_training_sequence() loop."""
+    codes, corrs = detect_training_sequences(bits, stride=2, max_len=max_len)
+    if len(codes) == 0:
+        return []
+    hits = (codes != 0) & (corrs >= _BURST_MIN_CORR)
+    bursts: list[tuple[int, TrainSeq]] = []
+    count = len(codes)
+    step = _BURST_BITS // 2
+    idx = 0
+    while idx < count:
+        if hits[idx]:
+            bursts.append((idx * 2, _TS_TRAINSEQ_BY_CODE[int(codes[idx])]))
+            idx += step
+        else:
+            idx += 1
+    return bursts
 
 
 def build_cdecoder_block(type4_bits: np.ndarray) -> Optional[bytes]:

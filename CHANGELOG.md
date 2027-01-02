@@ -1,5 +1,11 @@
 # TetraEar Changelog
 
+## Unreleased
+
+### 🐛 Bug Fixes
+- **Real-signal demodulation**: Fixed the π/4-DQPSK dibit mapping in `SignalProcessor.demodulate_dqpsk` to match ETSI EN 300 392-2 Table 5.1 (+π/4→00, +3π/4→01, −π/4→10, −3π/4→11). The previous code swapped 01 and 10, so the synthetic loopback still passed but every real TETRA frame failed its CRC. On a real 390.313 MHz capture, decoded frames went from 0/311 CRC-valid to 696 frames with 100% CRC-valid SB1/SB2/NDB/SCH_F blocks (MCC 262, MNC 1001).
+- **Regression fixture**: Added a real-IQ excerpt test (`tests/unit/test_tetra_real_iq.py`) locking the on-air decoding result.
+
 ## Version 2.3 - February 2026
 
 ### 🐛 Bug Fixes
