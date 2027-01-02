@@ -2412,6 +2412,402 @@ class CaptureThread(QThread):
                 logger.debug(f"Error stopping raw audio recording: {e}")
 
 
+class TEA1SearchWorker(QThread):
+    """Run a TEA1 reduced-key search off the GUI thread."""
+
+    progress = pyqtSignal(int, int, float)
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, mode, frame1, frame2=None, keystream=None, nbytes=4, parent=None, accept=None):
+        super().__init__(parent)
+        from tetraear.core.tea1_crack import crack_known_keystream, crack_two_frames
+
+        self._mode = mode
+        self._frame1 = frame1
+        self._frame2 = frame2
+        self._keystream = keystream
+        self._nbytes = nbytes
+        self._accept = accept
+        self._crack_known_keystream = crack_known_keystream
+        self._crack_two_frames = crack_two_frames
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        self.cancel_event.set()
+
+    def _on_progress(self, done, total, elapsed):
+        self.progress.emit(int(done), int(total), float(elapsed))
+
+    def run(self):
+        from tetraear.core.tea1_crack import SearchCancelled
+
+        try:
+            if self._mode == "two_frame":
+                result = self._crack_two_frames(
+                    self._frame1, self._frame2, nbytes=self._nbytes,
+                    progress=self._on_progress, cancel=self.cancel_event,
+                    accept=self._accept,
+                )
+            else:
+                result = self._crack_known_keystream(
+                    self._frame1, self._keystream, nbytes=self._nbytes,
+                    progress=self._on_progress, cancel=self.cancel_event,
+                    accept=self._accept,
+                )
+            self.completed.emit(result)
+        except SearchCancelled:
+            self.completed.emit(None)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class TEA1RecoveryDialog(QDialog):
+    """Dialog for TEA1 reduced-key recovery (CVE-2022-24402)."""
+
+    def __init__(self, get_live_candidates, add_key_callback, parent=None):
+        super().__init__(parent)
+        from tetraear.core.tea1_crack import (
+            TEA1Frame, load_candidates_from_jsonl, suggest_frame_pairs, verify_key, native_engine_info,
+        )
+
+        self._get_live_candidates = get_live_candidates
+        self._add_key_callback = add_key_callback
+        self._load_candidates_from_jsonl = load_candidates_from_jsonl
+        self._suggest_frame_pairs = suggest_frame_pairs
+        self._verify_key = verify_key
+        self._TEA1Frame = TEA1Frame
+
+        self.candidates = []
+        self.worker = None
+        self.last_result = None
+
+        self.setWindowTitle("TEA1 key recovery (CVE-2022-24402)")
+        self.setMinimumWidth(760)
+        self._build_ui()
+        engine = native_engine_info()
+        if engine.get("available"):
+            self.engine_label.setText("Engine: native C (multi-threaded)")
+        else:
+            self.engine_label.setText(
+                f"Engine: pure Python (slow) — native unavailable: {engine.get('error')}"
+            )
+        self.refresh_live(quiet=True)
+
+    def _build_ui(self):
+        from tetraear.core.tea1_crack import KEYSPACE_SIZE  # noqa: F401
+
+        layout = QVBoxLayout(self)
+
+        info = QLabel(
+            "TEA1 compresses its 80-bit key into a 32-bit register, so the effective key space is 2^32.\n"
+            "Two-frame mode: select 2+ captured frames with the same plaintext prefix (consecutive frames\n"
+            "of the same speaker). A 4-byte match has ~1 false positive on average, so select 3+ frames\n"
+            "to confirm the key. Known-keystream mode: use 5+ bytes of ciphertext XOR known plaintext.\n"
+            "Use only on networks you are owner of or authorised to test."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        self.engine_label = QLabel("Engine: …")
+        layout.addWidget(self.engine_label)
+
+        # Candidate frames -------------------------------------------------
+        cand_group = QGroupBox("Encrypted frame candidates")
+        cand_layout = QVBoxLayout(cand_group)
+        btn_row = QHBoxLayout()
+        self.refresh_btn = QPushButton("Refresh from capture")
+        self.refresh_btn.clicked.connect(lambda: self.refresh_live())
+        btn_row.addWidget(self.refresh_btn)
+        self.load_jsonl_btn = QPushButton("Load from JSONL log…")
+        self.load_jsonl_btn.clicked.connect(self.on_load_jsonl)
+        btn_row.addWidget(self.load_jsonl_btn)
+        self.suggest_btn = QPushButton("Select suggested pair")
+        self.suggest_btn.clicked.connect(self.on_suggest_pair)
+        btn_row.addWidget(self.suggest_btn)
+        btn_row.addStretch()
+        cand_layout.addLayout(btn_row)
+
+        self.cand_table = QTableWidget(0, 5)
+        self.cand_table.setHorizontalHeaderLabels(["#", "TDMA (hn/mn/fn/tn/dir)", "Ciphertext (hex)", "Source", "Plaintext check"])
+        self.cand_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.cand_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.cand_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.cand_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.cand_table.setMinimumHeight(140)
+        cand_layout.addWidget(self.cand_table)
+        layout.addWidget(cand_group)
+
+        # Manual input -----------------------------------------------------
+        manual_group = QGroupBox("Manual frame input (telive/teatime key recovery candidates)")
+        manual_layout = QVBoxLayout(manual_group)
+        self.manual_cb = QCheckBox("Use manual frame input instead of selected candidates")
+        manual_layout.addWidget(self.manual_cb)
+
+        self.manual_fields = {}
+        for idx, title in ((1, "Frame 1"), (2, "Frame 2")):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(title))
+            row.addWidget(QLabel("HN"))
+            hn = QSpinBox(); hn.setRange(0, 0xFFFF); hn.setValue(110)
+            row.addWidget(hn)
+            row.addWidget(QLabel("MN"))
+            mn = QSpinBox(); mn.setRange(1, 60); mn.setValue(30)
+            row.addWidget(mn)
+            row.addWidget(QLabel("FN"))
+            fn = QSpinBox(); fn.setRange(1, 18); fn.setValue(6 if idx == 1 else 7)
+            row.addWidget(fn)
+            row.addWidget(QLabel("TN"))
+            tn = QSpinBox(); tn.setRange(1, 4); tn.setValue(1)
+            row.addWidget(tn)
+            row.addWidget(QLabel("Dir"))
+            direction = QComboBox(); direction.addItems(["0 DL", "1 UL"])
+            row.addWidget(direction)
+            row.addWidget(QLabel("CT hex"))
+            ct = QLineEdit(); ct.setPlaceholderText("ciphertext prefix hex")
+            row.addWidget(ct, 1)
+            self.manual_fields[idx] = {"hn": hn, "mn": mn, "fn": fn, "tn": tn, "dir": direction, "ct": ct}
+            manual_layout.addLayout(row)
+
+        ks_row = QHBoxLayout()
+        ks_row.addWidget(QLabel("Known keystream hex (known-keystream mode)"))
+        self.ks_edit = QLineEdit()
+        self.ks_edit.setPlaceholderText("e.g. 0BE7FE9AE1EA459F (ciphertext XOR known plaintext)")
+        ks_row.addWidget(self.ks_edit, 1)
+        manual_layout.addLayout(ks_row)
+        layout.addWidget(manual_group)
+
+        # Options ----------------------------------------------------------
+        opt_row = QHBoxLayout()
+        opt_row.addWidget(QLabel("Mode"))
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItems(["Two frames (same plaintext prefix)", "Known keystream prefix"])
+        opt_row.addWidget(self.mode_combo)
+        opt_row.addWidget(QLabel("Bytes to match"))
+        self.bytes_spin = QSpinBox()
+        self.bytes_spin.setRange(1, 8)
+        self.bytes_spin.setValue(4)
+        opt_row.addWidget(self.bytes_spin)
+        opt_row.addStretch()
+        layout.addLayout(opt_row)
+
+        # Progress ---------------------------------------------------------
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        layout.addWidget(self.progress_bar)
+        self.status_label = QLabel("Idle")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        action_row = QHBoxLayout()
+        self.start_btn = QPushButton("Start recovery")
+        self.start_btn.clicked.connect(self.on_start)
+        action_row.addWidget(self.start_btn)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.on_stop)
+        action_row.addWidget(self.stop_btn)
+        self.add_key_btn = QPushButton("Add recovered key to loaded keys")
+        self.add_key_btn.setEnabled(False)
+        self.add_key_btn.clicked.connect(self.on_add_key)
+        action_row.addWidget(self.add_key_btn)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+
+    # -- candidate management ------------------------------------------------
+    def _set_candidates(self, candidates):
+        self.candidates = list(candidates)
+        self.cand_table.setRowCount(len(self.candidates))
+        for row, frame in enumerate(self.candidates):
+            t = frame.tdma
+            self.cand_table.setItem(row, 0, QTableWidgetItem(str(row + 1)))
+            self.cand_table.setItem(row, 1, QTableWidgetItem(f"{t.hn}/{t.mn}/{t.fn}/{t.tn}/{t.direction}"))
+            self.cand_table.setItem(row, 2, QTableWidgetItem(frame.hex_ciphertext()))
+            self.cand_table.setItem(row, 3, QTableWidgetItem(str(frame.source)))
+            self.cand_table.setItem(row, 4, QTableWidgetItem(""))
+        self.status_label.setText(f"{len(self.candidates)} candidate frame(s)")
+
+    def refresh_live(self, quiet=False):
+        try:
+            live = list(self._get_live_candidates() or [])
+        except Exception as exc:
+            live = []
+            logger.debug("TEA1 live candidates refresh failed: %s", exc)
+        if live:
+            self._set_candidates(live)
+            if not quiet:
+                self.status_label.setText(f"Loaded {len(live)} live candidate frame(s)")
+        elif not quiet:
+            self.status_label.setText("No live candidate frames available yet")
+
+    def on_load_jsonl(self):
+        file_path, _ = QFileDialog.getOpenFileName(self, "Load frames JSONL log", "", "JSONL Files (*.jsonl);;All Files (*.*)")
+        if not file_path:
+            return
+        try:
+            candidates = self._load_candidates_from_jsonl(file_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "TEA1 recovery", f"Cannot load JSONL log: {exc}")
+            return
+        if candidates:
+            self._set_candidates(candidates)
+            self.status_label.setText(f"Loaded {len(candidates)} candidate frame(s) from {file_path}")
+        else:
+            self.status_label.setText("No TEA1 candidate frames found in that log")
+
+    def _selected_candidates(self):
+        rows = sorted({idx.row() for idx in self.cand_table.selectionModel().selectedRows()})
+        return [self.candidates[r] for r in rows if 0 <= r < len(self.candidates)]
+
+    def on_suggest_pair(self):
+        pairs = self._suggest_frame_pairs(self.candidates)
+        if not pairs:
+            self.status_label.setText("No consecutive same-slot frame pair found")
+            return
+        i, j = pairs[0]
+        self.cand_table.clearSelection()
+        self.cand_table.selectRow(i)
+        selection = self.cand_table.selectionModel()
+        from PyQt6.QtCore import QItemSelectionModel
+        selection.select(
+            self.cand_table.model().index(j, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        self.status_label.setText(f"Selected candidate pair #{i + 1} and #{j + 1}")
+
+    def _manual_frame(self, index):
+        fields = self.manual_fields[index]
+        ct_hex = fields["ct"].text().strip().replace(" ", "")
+        if len(ct_hex) < 2:
+            raise ValueError(f"Frame {index}: ciphertext hex is required")
+        return self._TEA1Frame.from_hex(
+            int(fields["hn"].value()), int(fields["mn"].value()), int(fields["fn"].value()),
+            int(fields["tn"].value()), int(fields["dir"].currentIndex()), ct_hex,
+            source="manual",
+        )
+
+    # -- search --------------------------------------------------------------
+    def on_start(self):
+        if self.worker and self.worker.isRunning():
+            return
+        try:
+            mode = "two_frame" if self.mode_combo.currentIndex() == 0 else "known_keystream"
+            verify_frames = None
+            if self.manual_cb.isChecked():
+                frame1 = self._manual_frame(1)
+                frame2 = self._manual_frame(2) if mode == "two_frame" else None
+                keystream_hex = self.ks_edit.text().strip()
+            else:
+                selected = self._selected_candidates()
+                if mode == "two_frame":
+                    if len(selected) < 2:
+                        raise ValueError("Select at least two candidate frames (or tick manual input)")
+                    frame1, frame2 = selected[0], selected[1]
+                    if len(selected) >= 3:
+                        verify_frames = selected
+                else:
+                    if len(selected) != 1:
+                        raise ValueError("Select one candidate frame (or tick manual input)")
+                    frame1, frame2 = selected[0], None
+                keystream_hex = self.ks_edit.text().strip()
+            nbytes = self.bytes_spin.value()
+            keystream = None
+            if mode == "known_keystream":
+                keystream_hex = keystream_hex.replace(" ", "")
+                if len(keystream_hex) < 2:
+                    raise ValueError("Known keystream hex is required in known-keystream mode")
+                keystream = bytes.fromhex(keystream_hex)
+                if frame2 is not None:
+                    raise ValueError("Known-keystream mode uses a single frame")
+                nbytes = None
+                if len(keystream) < 5:
+                    self.status_label.setText(
+                        "Warning: fewer than 5 known keystream bytes — a false positive key is likely"
+                    )
+            accept = None
+            if verify_frames:
+                accept = lambda key: self._verify_key(verify_frames, key)
+        except ValueError as exc:
+            QMessageBox.warning(self, "TEA1 recovery", str(exc))
+            return
+
+        self.last_result = None
+        self.add_key_btn.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Searching TEA1 key space (2^32)...")
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+
+        self.worker = TEA1SearchWorker(mode, frame1, frame2, keystream, nbytes, parent=self, accept=accept)
+        self.worker.progress.connect(self.on_worker_progress)
+        self.worker.completed.connect(self.on_worker_done)
+        self.worker.failed.connect(self.on_worker_failed)
+        self.worker.start()
+
+    def on_stop(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.status_label.setText("Stopping…")
+
+    def on_worker_progress(self, done, total, elapsed):
+        pct = int(1000 * done / total) if total else 0
+        self.progress_bar.setValue(max(0, min(1000, pct)))
+        speed = done / elapsed if elapsed > 0 else 0.0
+        eta = (total - done) / speed if speed > 0 else float("inf")
+        self.status_label.setText(
+            f"{done:,} / {total:,} keys — {speed / 1e6:.2f} Mkeys/s — ETA {eta:.0f}s"
+        )
+
+    def on_worker_done(self, result):
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        if result is None:
+            self.progress_bar.setValue(0)
+            self.status_label.setText("Search finished without a key (cancelled or no match)")
+            return
+        self.last_result = result
+        self.progress_bar.setValue(1000)
+
+        # Verify against captured candidates
+        verification = ""
+        try:
+            selected = self._selected_candidates()
+            frames = selected if len(selected) >= 2 else []
+            if frames:
+                ok = self._verify_key(frames, result.key, expected_prefix=None)
+                verification = " — plaintext prefix consistent across selected frames" if ok else " — NOT consistent, verify with another frame"
+                for row in range(self.cand_table.rowCount()):
+                    frame = self.candidates[row]
+                    from tetraear.core.tea1_crack import keystream_bytes
+                    ks = keystream_bytes(result.key, frame.short_iv, len(frame.ciphertext))
+                    pt = bytes(a ^ b for a, b in zip(frame.ciphertext, ks)).hex().upper()
+                    self.cand_table.setItem(row, 4, QTableWidgetItem(pt))
+        except Exception as exc:
+            logger.debug("TEA1 verification display failed: %s", exc)
+
+        self.status_label.setText(
+            f"Key found: {result.key_hex} (32-bit reduced) — {result.engine}, "
+            f"{result.tested / result.elapsed / 1e6:.2f} Mkeys/s in {result.elapsed:.1f}s{verification}"
+        )
+        self.add_key_btn.setEnabled(True)
+
+    def on_worker_failed(self, message):
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.status_label.setText(f"Search failed: {message}")
+
+    def on_add_key(self):
+        if not self.last_result:
+            return
+        key_hex = self.last_result.key_hex
+        try:
+            self._add_key_callback(key_hex)
+            self.status_label.setText(f"Added TEA1 reduced key {key_hex} to loaded keys")
+        except Exception as exc:
+            QMessageBox.warning(self, "TEA1 recovery", f"Cannot add key: {exc}")
+
+
 class ModernTetraGUI(QMainWindow):
     """Modern TETRA decoder GUI."""
     
@@ -2427,6 +2823,7 @@ class ModernTetraGUI(QMainWindow):
         self.frame_count = 0
         self.decrypted_count = 0
         self.scanner_dialog = None
+        self.tea1_dialog = None
         self.encryption_keys = []
         self.auto_spectrum_enabled = False
         self._last_auto_spectrum_time = 0.0
@@ -2848,6 +3245,19 @@ class ModernTetraGUI(QMainWindow):
         button_row2.addWidget(about_btn, 1)
         
         button_layout.addLayout(button_row2)
+
+        # TEA1 key recovery (CVE-2022-24402)
+        button_row3 = QHBoxLayout()
+        button_row3.setSpacing(6)
+        self.recover_tea1_btn = QPushButton("🔓 Recover TEA1 key (CVE-2022-24402)")
+        self.recover_tea1_btn.setToolTip(
+            "Brute-force the 32-bit reduced TEA1 key from captured encrypted frames"
+        )
+        self.recover_tea1_btn.clicked.connect(self.on_recover_tea1)
+        self.recover_tea1_btn.setMinimumHeight(36)
+        self.recover_tea1_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        button_row3.addWidget(self.recover_tea1_btn, 1)
+        button_layout.addLayout(button_row3)
 
         # Moved Spectrum Display toggles here for easier access
         toggles_layout = QVBoxLayout()
@@ -3913,8 +4323,9 @@ class ModernTetraGUI(QMainWindow):
                         # Remove any non-hex characters
                         key = ''.join(c for c in line if c in '0123456789abcdefABCDEF')
                         
-                        # Validate key length (80 bits = 20 hex chars, but accept 16-32 chars)
-                        if 16 <= len(key) <= 32:
+                        # Validate key length: 8 hex chars = reduced TEA1 key (CVE-2022-24402),
+                        # 20 = 80-bit TEA1, 32 = 128-bit TEA2/TEA3/TEA4.
+                        if 8 <= len(key) <= 32:
                             keys_loaded.append(key.lower())
                 
                 if keys_loaded:
@@ -3933,7 +4344,49 @@ class ModernTetraGUI(QMainWindow):
                 self.log(f"❌ Error loading keys: {e}")
                 logger.error(f"Error loading keys: {e}")
 
-    
+    # ------------------------------------------------------------------
+    # TEA1 key recovery (CVE-2022-24402)
+    # ------------------------------------------------------------------
+
+    def _get_live_tea1_candidates(self):
+        """Return encrypted frame candidates collected by the live decoder."""
+        thread = self.capture_thread
+        decoder = getattr(thread, "decoder", None) if thread else None
+        if decoder is None:
+            return []
+        try:
+            return decoder.get_tea1_candidates()
+        except Exception as exc:
+            logger.debug("TEA1 candidate lookup failed: %s", exc)
+            return []
+
+    def _add_recovered_tea1_key(self, key_hex: str) -> None:
+        """Register a recovered 32-bit reduced TEA1 key as a user key."""
+        key_hex = key_hex.strip().lower()
+        if len(key_hex) != 8:
+            raise ValueError(f"reduced TEA1 key must be 8 hex chars, got {key_hex!r}")
+        int(key_hex, 16)
+        if key_hex not in self.encryption_keys:
+            self.encryption_keys.append(key_hex)
+        if self.capture_thread and self.capture_thread.isRunning():
+            self.capture_thread.set_keys(self.encryption_keys)
+        self.log(f"🔓 TEA1 reduced key loaded: {key_hex.upper()}")
+
+    def on_recover_tea1(self):
+        """Open the TEA1 key recovery dialog."""
+        dialog = getattr(self, "tea1_dialog", None)
+        if dialog is None:
+            dialog = TEA1RecoveryDialog(
+                self._get_live_tea1_candidates,
+                self._add_recovered_tea1_key,
+                parent=self,
+            )
+            self.tea1_dialog = dialog
+        dialog.refresh_live(quiet=True)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     @pyqtSlot(float, float)
     def on_signal(self, freq, power):
         """Handle signal detection."""
@@ -4595,6 +5048,8 @@ class ModernTetraGUI(QMainWindow):
                         "decrypt_confidence": frame.get("decrypt_confidence"),
                         "decryption_error": frame.get("decryption_error"),
                         "additional_info": frame.get("additional_info", {}),
+                        "tdma": frame.get("tdma"),
+                        "tea1_ciphertext_hex": frame.get("tea1_ciphertext_hex"),
                         "sds_message": frame.get("sds_message"),
                         "decoded_text": frame.get("decoded_text"),
                         "has_voice": bool(frame.get("has_voice")),
@@ -5008,6 +5463,8 @@ class ModernTetraGUI(QMainWindow):
                         "best_key": frame.get("best_key"),
                         "key_used": frame.get("key_used"),
                         "decrypt_confidence": frame.get("decrypt_confidence"),
+                        "tdma": frame.get("tdma"),
+                        "tea1_ciphertext_hex": frame.get("tea1_ciphertext_hex"),
                         "sds_message": frame.get("sds_message"),
                         "decoded_text": frame.get("decoded_text"),
                     },
