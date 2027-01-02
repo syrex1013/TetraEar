@@ -177,3 +177,92 @@ class TestRTLCapture:
                 assert capture.sample_rate in [2.4e6, 2.56e6]
         finally:
             capture_module.RTL_SDR_AVAILABLE = original_available
+
+    def test_open_reports_missing_library_reason(self, caplog):
+        """Test that an rtlsdr import failure is logged with an actionable hint."""
+        import tetraear.signal.capture as capture_module
+        capture = RTLCapture()
+        original_available = capture_module.RTL_SDR_AVAILABLE
+        original_error = capture_module.RTL_SDR_IMPORT_ERROR
+        try:
+            capture_module.RTL_SDR_AVAILABLE = False
+            capture_module.RTL_SDR_IMPORT_ERROR = "function 'rtlsdr_set_dithering' not found"
+            with caplog.at_level("ERROR", logger="tetraear.signal.capture"):
+                assert capture.open() is False
+            assert "RTL-SDR library not available" in caplog.text
+            assert "rtlsdr_set_dithering" in caplog.text
+            assert "pyrtlsdrlib" in caplog.text
+        finally:
+            capture_module.RTL_SDR_AVAILABLE = original_available
+            capture_module.RTL_SDR_IMPORT_ERROR = original_error
+
+    def test_describe_import_error(self):
+        """Test the hint returned for each kind of rtlsdr import failure."""
+        import tetraear.signal.capture as capture_module
+        missing_module = capture_module._describe_import_error("No module named 'rtlsdr'")
+        assert "requirements.txt" in missing_module
+        missing_library = capture_module._describe_import_error(
+            "Error loading librtlsdr. Make sure librtlsdr is in your path"
+        )
+        assert "pyrtlsdrlib" in missing_library
+
+
+@pytest.mark.integration
+class TestBiasTee:
+    """Test the RTL-SDR bias tee support."""
+
+    def test_bias_tee_default_off(self):
+        capture = RTLCapture()
+        assert capture.bias_tee is False
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_bias_tee_applied_on_open(self, enabled):
+        import tetraear.signal.capture as capture_module
+        capture = RTLCapture(bias_tee=enabled)
+        original_available = capture_module.RTL_SDR_AVAILABLE
+        try:
+            capture_module.RTL_SDR_AVAILABLE = True
+            with patch.object(capture_module, 'RtlSdr') as mock_rtl:
+                mock_sdr = MagicMock()
+                mock_rtl.return_value = mock_sdr
+                mock_sdr.get_device_serial_addresses.return_value = ['00000001']
+
+                assert capture.open() is True
+                mock_sdr.set_bias_tee.assert_called_once_with(enabled)
+        finally:
+            capture_module.RTL_SDR_AVAILABLE = original_available
+
+    def test_set_bias_tee_updates_open_device(self):
+        capture = RTLCapture()
+        mock_sdr = MagicMock()
+        capture.sdr = mock_sdr
+
+        capture.set_bias_tee(True)
+        mock_sdr.set_bias_tee.assert_called_once_with(True)
+        assert capture.bias_tee is True
+
+        capture.set_bias_tee(False)
+        mock_sdr.set_bias_tee.assert_called_with(False)
+        assert capture.bias_tee is False
+
+    def test_set_bias_tee_without_device_only_stores_state(self):
+        capture = RTLCapture()
+        capture.set_bias_tee(True)
+        assert capture.bias_tee is True
+
+    def test_open_succeeds_when_driver_lacks_bias_tee(self):
+        import tetraear.signal.capture as capture_module
+        capture = RTLCapture(bias_tee=True)
+        original_available = capture_module.RTL_SDR_AVAILABLE
+        try:
+            capture_module.RTL_SDR_AVAILABLE = True
+            with patch.object(capture_module, 'RtlSdr') as mock_rtl:
+                mock_sdr = MagicMock()
+                mock_sdr.set_bias_tee.side_effect = AttributeError("no bias tee")
+                mock_rtl.return_value = mock_sdr
+                mock_sdr.get_device_serial_addresses.return_value = ['00000001']
+
+                assert capture.open() is True
+                assert capture.sdr is mock_sdr
+        finally:
+            capture_module.RTL_SDR_AVAILABLE = original_available

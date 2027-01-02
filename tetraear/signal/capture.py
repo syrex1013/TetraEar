@@ -28,6 +28,7 @@ import logging
 import warnings
 
 # Lazy import of RtlSdr to avoid DLL loading issues during import
+RTL_SDR_IMPORT_ERROR = None
 try:
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -37,17 +38,43 @@ try:
         )
         from rtlsdr import RtlSdr
     RTL_SDR_AVAILABLE = True
-except (ImportError, OSError):
+except Exception as exc:  # ctypes raises AttributeError when librtlsdr lacks a symbol
     RTL_SDR_AVAILABLE = False
     RtlSdr = None  # type: ignore
+    RTL_SDR_IMPORT_ERROR = str(exc) or exc.__class__.__name__
 
 logger = logging.getLogger(__name__)
+
+RTLSDR_INSTALL_HINT = (
+    "Install or repair the RTL-SDR libraries with: "
+    "pip install --upgrade pyrtlsdr pyrtlsdrlib"
+)
+
+
+def _describe_import_error(error):
+    """Turn an rtlsdr import failure into an actionable message."""
+    if not error:
+        return RTLSDR_INSTALL_HINT
+    text = error.lower()
+    if "no module named" in text:
+        return "The pyrtlsdr package is missing. Install dependencies with: pip install -r requirements.txt"
+    if "not found" in text or "undefined symbol" in text:
+        return (
+            "The librtlsdr library in use is older than the installed pyrtlsdr "
+            "(missing symbol). " + RTLSDR_INSTALL_HINT
+        )
+    if "error loading librtlsdr" in text or "could not load" in text or "cannot open" in text:
+        return (
+            "librtlsdr could not be loaded. " + RTLSDR_INSTALL_HINT +
+            ", or make sure librtlsdr is installed and on PATH."
+        )
+    return RTLSDR_INSTALL_HINT
 
 
 class RTLCapture:
     """Handles RTL-SDR device configuration and signal capture."""
     
-    def __init__(self, frequency=400e6, sample_rate=1.8e6, gain='auto'):
+    def __init__(self, frequency=400e6, sample_rate=1.8e6, gain='auto', bias_tee=False):
         """
         Initialize RTL-SDR capture.
         
@@ -55,10 +82,12 @@ class RTLCapture:
             frequency: Center frequency in Hz
             sample_rate: Sample rate in Hz
             gain: Gain setting ('auto' or numeric value)
+            bias_tee: Enable the 5V bias tee on the antenna port
         """
         self.frequency = frequency
         self.sample_rate = sample_rate
         self.gain = gain
+        self.bias_tee = bool(bias_tee)
         self.sdr = None
         
     def open(self):
@@ -73,6 +102,9 @@ class RTLCapture:
         """
         if not RTL_SDR_AVAILABLE:
             logger.error("RTL-SDR library not available")
+            if RTL_SDR_IMPORT_ERROR:
+                logger.error(f"Import error: {RTL_SDR_IMPORT_ERROR}")
+            logger.error(_describe_import_error(RTL_SDR_IMPORT_ERROR))
             return False
         
         try:
@@ -95,11 +127,7 @@ class RTLCapture:
                 self.sdr.gain = float(self.gain)
             else:
                 self.sdr.gain = self.gain
-            try:
-                self.sdr.set_bias_tee(False)
-            except AttributeError:
-                # Older librtlsdr.dll doesn't have this function
-                pass
+            self._apply_bias_tee()
             
             # Try to get serial, but don't fail if we can't
             try:
@@ -139,6 +167,28 @@ class RTLCapture:
                 logger.error("=" * 60)
             
             return False
+    
+    def _apply_bias_tee(self):
+        """Push the current bias-tee state to the opened device."""
+        if self.sdr is None:
+            return False
+        try:
+            self.sdr.set_bias_tee(self.bias_tee)
+        except (AttributeError, NotImplementedError):
+            # Older librtlsdr.dll / clone drivers don't expose set_bias_tee
+            logger.warning("Bias-T not supported by this RTL-SDR driver")
+            return False
+        except Exception as e:
+            logger.warning(f"Failed to set Bias-T: {e}")
+            return False
+        logger.info(f"Bias-T: {'ON' if self.bias_tee else 'OFF'}")
+        return True
+
+    def set_bias_tee(self, enabled: bool):
+        """Enable or disable the 5V bias tee on the antenna port."""
+        self.bias_tee = bool(enabled)
+        if self.sdr is not None:
+            self._apply_bias_tee()
     
     def read_samples(self, num_samples=1024*1024):
         """
