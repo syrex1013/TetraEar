@@ -21,6 +21,7 @@ import numpy as np
 from tetraear.signal.capture import RTLCapture
 from tetraear.signal.processor import SignalProcessor
 from tetraear.core.decoder import TetraDecoder
+from tetraear.core.keyfile import load_key_file
 from tetraear.audio.voice import VoiceProcessor
 
 
@@ -32,21 +33,11 @@ def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _clean_key_line(line: str) -> str:
-    hex_chars = "0123456789abcdefABCDEF"
-    return "".join(c for c in line if c in hex_chars)
-
-
-def _load_keys(path: Path) -> list[str]:
-    keys: list[str] = []
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("//"):
-            continue
-        cleaned = _clean_key_line(line)
-        if len(cleaned) >= 20:
-            keys.append(cleaned)
-    return keys
+def _load_keys(path: Path) -> list[tuple[str | None, str]]:
+    result = load_key_file(path)
+    for error in result.errors:
+        print(f"[WARN] Ignored key file {error}")
+    return result.keys
 
 
 def _extract_codec_input_from_bits(bits: np.ndarray | list[int]) -> bytes | None:
