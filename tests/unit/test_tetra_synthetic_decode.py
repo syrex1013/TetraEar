@@ -166,7 +166,7 @@ def _make_normal_burst(train_seq="P", seed=2, mcc=208, mnc=1, colour=13):
 def _bits_to_phase(bits):
     pairs = np.asarray(bits, dtype=np.uint8).reshape(-1, 2)
     values = (pairs[:, 0] << 1) | pairs[:, 1]
-    return np.array([1, -1, 3, -3])[values]  # ETSI Table 5.1, in pi/4 units
+    return np.array([1, 3, -1, -3])[values]  # ETSI Table 5.1, in pi/4 units
 
 
 def _rrc(t, alpha=0.35, ts=1 / 18000.0):

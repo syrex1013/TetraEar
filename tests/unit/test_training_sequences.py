@@ -223,7 +223,7 @@ class TestDemodulateParity:
         raw_diffs = [samples[i + 1] * np.conj(samples[i]) for i in range(len(samples) - 1)]
         mean_rot = np.mean(np.array(raw_diffs) ** 4) if raw_diffs else 0.0
         delta = np.angle(-mean_rot) / 4.0 if abs(mean_rot) > 1e-12 else 0.0
-        ideal_angles = np.array([np.pi / 4, -np.pi / 4, 3 * np.pi / 4, -3 * np.pi / 4])
+        ideal_angles = np.array([np.pi / 4, 3 * np.pi / 4, -np.pi / 4, -3 * np.pi / 4])
         for raw in raw_diffs:
             diff = raw * np.exp(-1j * delta)
             phase_diff = np.angle(diff)
@@ -242,7 +242,7 @@ class TestDemodulateParity:
                 samples = (rng.standard_normal(400) + 1j * rng.standard_normal(400)).astype(np.complex64)
             else:
                 syms = rng.integers(0, 4, size=100)
-                angles = np.cumsum(np.array([np.pi / 4, -np.pi / 4, 3 * np.pi / 4, -3 * np.pi / 4])[syms])
+                angles = np.cumsum(np.array([np.pi / 4, 3 * np.pi / 4, -np.pi / 4, -3 * np.pi / 4])[syms])
                 samples = np.repeat(np.exp(1j * angles), 4).astype(np.complex64)
                 samples = samples + 0.05 * (rng.standard_normal(len(samples)) + 1j * rng.standard_normal(len(samples)))
             ref_symbols, ref_conf = self._scalar_demodulate(samples)

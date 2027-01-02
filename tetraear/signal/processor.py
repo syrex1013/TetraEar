@@ -162,7 +162,9 @@ class SignalProcessor:
         # +3π/4 -> Bits (0,1) -> Symbol 1
         # -π/4  -> Bits (1,0) -> Symbol 2
         # -3π/4 -> Bits (1,1) -> Symbol 3
-        ideal_angles = np.array([np.pi/4, -np.pi/4, 3*np.pi/4, -3*np.pi/4])
+        # ETSI EN 300 392-2 Table 5.1: +π/4 -> 00, +3π/4 -> 01,
+        # -π/4 -> 10, -3π/4 -> 11.
+        ideal_angles = np.array([np.pi/4, 3*np.pi/4, -np.pi/4, -3*np.pi/4])
         diffs = np.abs(
             np.angle(np.exp(1j * (phase_diff[:, None] - ideal_angles[None, :])))
         )
