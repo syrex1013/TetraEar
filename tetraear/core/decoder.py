@@ -574,6 +574,14 @@ class TetraDecoder:
                                 additional_info['talkgroup'] = call_meta.talkgroup_id
                             if call_meta.source_ssi:
                                 additional_info['source_ssi'] = call_meta.source_ssi
+                            if call_meta.location_area is not None:
+                                additional_info['location_area'] = call_meta.location_area
+                            if call_meta.main_carrier is not None:
+                                additional_info['main_carrier'] = call_meta.main_carrier
+                            if call_meta.mcc:
+                                additional_info.setdefault('mcc', call_meta.mcc)
+                            if call_meta.mnc:
+                                additional_info.setdefault('mnc', call_meta.mnc)
                         
                         # Try to decode SDS message if not encrypted
                         # Use reassembled data if available, otherwise use current PDU data
@@ -1005,10 +1013,14 @@ class TetraDecoder:
                                 "source_ssi": call_meta.source_ssi,
                                 "dest_ssi": call_meta.dest_ssi,
                                 "channel": call_meta.channel_allocated,
+                                "call_identifier": call_meta.call_identifier,
+                                "priority": call_meta.call_priority,
                                 "encryption": call_meta.encryption_enabled,
                                 "encryption_alg": call_meta.encryption_algorithm,
                                 "mcc": call_meta.mcc,
                                 "mnc": call_meta.mnc,
+                                "location_area": call_meta.location_area,
+                                "main_carrier": call_meta.main_carrier,
                             }
 
                 frames.append(frame_data)

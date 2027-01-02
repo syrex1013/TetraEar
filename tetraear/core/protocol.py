@@ -146,6 +146,8 @@ class CallMetadata:
     duplex_mode: str = "simplex"
     encryption_enabled: bool = False
     encryption_algorithm: Optional[str] = None
+    location_area: Optional[int] = None
+    main_carrier: Optional[int] = None
 
 
 class TetraProtocolParser:
@@ -903,6 +905,21 @@ class TetraProtocolParser:
             return None
         mle_pdisc = self._bits_to_uint(tl_sdu_bits, 0, 3)
         use_lsb = False
+        if mle_pdisc == 5:  # TMLE_PDISC_MLE: MLE PDU (network broadcast, etc.)
+            mle_type = self._bits_to_uint(tl_sdu_bits, 3, 3)
+            mle_type_lsb = self._bits_to_uint(tl_sdu_bits, 3, 3, lsb=True)
+            if mle_type == 2 or mle_type_lsb == 2:  # D-NWRK-BROADCAST
+                return CallMetadata(
+                    call_type="Broadcast",
+                    talkgroup_id=None,
+                    source_ssi=None,
+                    dest_ssi=None,
+                    channel_allocated=None,
+                    mcc=self.mcc,
+                    mnc=self.mnc,
+                    encryption_enabled=False,
+                )
+            return None
         if mle_pdisc != 2:  # TMLE_PDISC_CMCE
             mle_pdisc_lsb = self._bits_to_uint(tl_sdu_bits, 0, 3, lsb=True)
             if mle_pdisc_lsb != 2:
@@ -998,7 +1015,7 @@ class TetraProtocolParser:
         _ = bits_to_uint(n, 8); n += 8  # basic info
         _ = bits_to_uint(n, 2); n += 2  # tx grant
         _ = bits_to_uint(n, 1); n += 1  # tx perm
-        _ = bits_to_uint(n, 4); n += 4  # call prio
+        call_prio = bits_to_uint(n, 4); n += 4  # call prio
         if n >= len(bits):
             return None
         o_bit = bits_to_uint(n, 1); n += 1
@@ -1036,7 +1053,7 @@ class TetraProtocolParser:
             dest_ssi=None,
             channel_allocated=resource.get("carrier"),
             call_identifier=call_ident,
-            call_priority=0,
+            call_priority=call_prio,
             mcc=self.mcc,
             mnc=self.mnc,
             encryption_enabled=resource.get("encryption_mode", 0) > 0,
@@ -1394,58 +1411,53 @@ class TetraProtocolParser:
 
     def _parse_broadcast(self, mac_pdu: MacPDU) -> Optional[CallMetadata]:
         """
-        Parse MAC-BROADCAST (SYSINFO/SYNC).
-        Extracts MCC, MNC, LA, Color Code.
-        """
-        data = mac_pdu.data
-        if len(data) < 5:
-            return None
-            
-        # D-MLE-SYNC structure (approximate):
-        # MCC (10 bits)
-        # MNC (14 bits)
-        # Neighbour Cell Info...
-        
-        try:
-            # Convert to bits for easier parsing
-            bits = BitArray(data)
-            
-            # MCC: 10 bits
-            mcc = bits[0:10].uint
-            
-            # MNC: 14 bits
-            mnc = bits[10:24].uint
-            
-            # Colour Code: 6 bits (often follows)
-            colour_code = bits[24:30].uint
-            
-            # VALIDATE: Real TETRA networks use MCC 200-799 (ITU-T E.212)
-            # Values outside this range indicate noise/invalid data
-            if mcc < 200 or mcc > 799:
-                logger.debug(f"Invalid MCC {mcc} - likely noise, not real TETRA")
-                return None
-            
-            # VALIDATE: MNC should be reasonable (0-999 typically)
-            if mnc > 999:
-                logger.debug(f"Invalid MNC {mnc} - likely noise, not real TETRA")
-                return None
-            
-            self._record_network_candidate(mcc, mnc, colour_code, strong=mac_pdu.crc_ok is True)
+        Parse MAC-BROADCAST (SYSINFO / ACCESS-DEFINE), ETSI EN 300 392-2 §21.4.4.
 
-            logger.info(f"Decoded TETRA network: MCC={mcc} MNC={mnc} CC={colour_code}")
-            
-            # Return metadata with just network info
+        SYSINFO carries the cell frequency/access parameters (main carrier, band,
+        offset, ...) followed by the D-MLE-SYSINFO TM-SDU (location area,
+        subscriber class, BS service details, §18.4.2.2). It does NOT carry
+        MCC/MNC: those come from the SYNC PDU decoded on BSCH (SB1), mirrored on
+        this parser as self.mcc / self.mnc.
+        """
+        if mac_pdu.crc_ok is False:
+            return None
+        extra = mac_pdu.extra or {}
+        if extra.get("broadcast_type") not in (None, 0):
+            return None
+
+        data = mac_pdu.data
+        if not data or len(data) < 6:
+            return None
+
+        try:
+            bits = BitArray(data)
+            # SYSINFO (21.4.4.1), after the 2-bit PDU type and 2-bit broadcast type
+            main_carrier = bits[0:12].uint
+            _freq_band = bits[12:16].uint
+            _freq_offset = bits[16:18].uint
+            _duplex_spacing = bits[18:21].uint
+            _reverse_operation = bits[21:22].uint
+
+            # D-MLE-SYSINFO is the 42-bit TM-SDU at bit 82 of the 124-bit block,
+            # i.e. bit 78 of the MAC-BROADCAST payload.
+            la = None
+            if len(data) >= 15:
+                la = bits[78:92].uint
+                self.la = la
+
             return CallMetadata(
-                call_type="Broadcast",
+                call_type="SYSINFO",
                 talkgroup_id=None,
                 source_ssi=None,
                 dest_ssi=None,
                 channel_allocated=None,
-                mcc=mcc,
-                mnc=mnc,
-                encryption_enabled=False
+                mcc=self.mcc,
+                mnc=self.mnc,
+                encryption_enabled=False,
+                location_area=la,
+                main_carrier=main_carrier,
             )
-        except:
+        except Exception:
             return None
     
     def parse_sds_message(self, mac_pdu: MacPDU) -> Optional[str]:

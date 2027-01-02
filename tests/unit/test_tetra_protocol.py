@@ -154,3 +154,184 @@ class TestTetraProtocolParser:
         parser.parse_burst(symbols, slot_number=0)
         # Stats should be updated (even if burst parsing fails)
         assert parser.stats['total_bursts'] >= initial_bursts
+
+
+def _pack_bits(bits):
+    """Pack a list/array of 0/1 bits to bytes (MSB first, zero padded)."""
+    out = bytearray()
+    for i in range(0, len(bits), 8):
+        chunk = bits[i:i + 8]
+        val = 0
+        for bit in chunk:
+            val = (val << 1) | int(bit)
+        val <<= (8 - len(chunk))
+        out.append(val)
+    return bytes(out)
+
+
+def _u(value, width):
+    return [(value >> (width - 1 - i)) & 1 for i in range(width)]
+
+
+@pytest.mark.unit
+class TestRealCallMetadataParsing:
+    """Validate CMCE/MLE/broadcast metadata extraction used to fill the UI tables."""
+
+    def _mac_resource_with_tm_sdu(self, tm_bits, address=0x123456, addr_type=1, carrier=3612):
+        bits = np.array(tm_bits, dtype=np.uint8)
+        return MacPDU(
+            pdu_type=PDUType.MAC_RESOURCE,
+            encrypted=False,
+            address=address,
+            length=(len(bits) + 7) // 8,
+            data=_pack_bits(tm_bits),
+            data_bits=bits,
+            tm_sdu_bits=bits,
+            crc_ok=True,
+            extra={
+                "addr_type": addr_type,
+                "address": address,
+                "ssi": address,
+                "encryption_mode": 0,
+                "carrier": carrier,
+            },
+        )
+
+    def test_cmce_d_setup_extracts_calling_ssi_and_gssi(self):
+        parser = TetraProtocolParser()
+        parser.mcc, parser.mnc = 262, 1001
+        bits = []
+        bits += _u(2, 4)            # LLC BL-UDATA
+        bits += _u(2, 3)            # MLE protocol discriminator: CMCE
+        bits += _u(7, 5)            # CMCE PDU type: D-SETUP
+        bits += _u(0x1234, 14)      # call identifier
+        bits += _u(0, 4)            # call timeout
+        bits += _u(0, 1)            # hook method
+        bits += _u(0, 1)            # duplex
+        bits += _u(0, 8)            # basic service information
+        bits += _u(0, 2)            # tx grant
+        bits += _u(0, 1)            # tx permission
+        bits += _u(3, 4)            # call priority
+        bits += _u(1, 1)            # O-bit
+        bits += _u(0, 1)            # notification not present
+        bits += _u(0, 1)            # temporary address not present
+        bits += _u(1, 1)            # calling party type present
+        bits += _u(1, 2)            # CPTI: 24-bit SSI
+        bits += _u(1234567, 24)     # calling SSI
+        pdu = self._mac_resource_with_tm_sdu(bits, address=0x00A1B2)
+        meta = parser.parse_call_metadata(pdu)
+        assert meta is not None
+        assert meta.call_type == "Group"
+        assert meta.source_ssi == 1234567
+        assert meta.talkgroup_id == 0x00A1B2
+        assert meta.call_identifier == 0x1234
+        assert meta.mcc == 262 and meta.mnc == 1001
+
+    def test_cmce_d_tx_granted_extracts_transmitting_ssi(self):
+        parser = TetraProtocolParser()
+        bits = []
+        bits += _u(2, 4)            # LLC BL-UDATA
+        bits += _u(2, 3)            # MLE protocol discriminator: CMCE
+        bits += _u(11, 5)           # CMCE PDU type: D-TX-GRANTED
+        bits += _u(0x2222, 14)      # call identifier
+        bits += _u(1, 2)            # tx grant
+        bits += _u(1, 1)            # tx permission
+        bits += _u(0, 1)            # encryption control
+        bits += _u(0, 1)            # reserved
+        bits += _u(1, 1)            # O-bit
+        bits += _u(0, 1)            # notification not present
+        bits += _u(1, 1)            # transmitting party type present
+        bits += _u(1, 2)            # TPTI: 24-bit SSI
+        bits += _u(7654321, 24)     # transmitting SSI
+        pdu = self._mac_resource_with_tm_sdu(bits, address=0x00C3D4)
+        meta = parser.parse_call_metadata(pdu)
+        assert meta is not None
+        assert meta.source_ssi == 7654321
+        assert meta.talkgroup_id == 0x00C3D4
+        assert meta.call_identifier == 0x2222
+
+    def test_mle_d_nwrk_broadcast_metadata(self):
+        parser = TetraProtocolParser()
+        parser.mcc, parser.mnc = 262, 1001
+        bits = []
+        bits += _u(2, 4)            # LLC BL-UDATA
+        bits += _u(5, 3)            # MLE protocol discriminator
+        bits += _u(2, 3)            # D-NWRK-BROADCAST
+        bits += _u(0x4533, 16)
+        bits += _u(0, 2)
+        bits += _u(0, 1)            # no optional field
+        pdu = self._mac_resource_with_tm_sdu(bits, address=0xFFFFFF)
+        meta = parser.parse_call_metadata(pdu)
+        assert meta is not None
+        assert meta.call_type == "Broadcast"
+        assert meta.source_ssi is None and meta.talkgroup_id is None
+        assert meta.mcc == 262 and meta.mnc == 1001
+
+    def test_mac_resource_address_fallback_extracts_talkgroup(self):
+        parser = TetraProtocolParser()
+        pdu = MacPDU(
+            pdu_type=PDUType.MAC_RESOURCE,
+            encrypted=False,
+            address=0x00ABCD,
+            length=8,
+            data=bytes(8),
+            crc_ok=True,
+            extra={"addr_type": 1, "address": 0x00ABCD, "ssi": 0x00ABCD},
+        )
+        meta = parser.parse_call_metadata(pdu)
+        assert meta is not None
+        assert meta.talkgroup_id == 0x00ABCD
+
+    def test_parse_broadcast_sysinfo(self):
+        parser = TetraProtocolParser()
+        parser.mcc, parser.mnc = 262, 1001
+        bits = []
+        bits += _u(3612, 12)        # main carrier
+        bits += _u(3, 4)            # frequency band
+        bits += _u(3, 2)            # frequency offset
+        bits += _u(0, 3)            # duplex spacing
+        bits += _u(0, 1)            # reverse operation
+        bits += _u(0, 2)            # number of common SCCH
+        bits += _u(0, 3)            # MS_TXPWR_MAX_CELL
+        bits += _u(0, 4)            # RXLEV_ACCESS_MIN
+        bits += _u(0, 4)            # ACCESS_PARAMETER
+        bits += _u(0, 4)            # RADIO_DOWNLINK_TIMEOUT
+        bits += _u(0, 1)            # cck_valid_no_hf
+        bits += _u(0, 16)           # hyperframe number
+        bits += _u(0, 2)            # optional field flag
+        bits += _u(0, 20)           # optional field
+        assert len(bits) == 78
+        bits += _u(283, 14)         # LA
+        bits += _u(2048, 16)        # subscriber class
+        bits += _u(3431, 12)        # BS service details
+        data = _pack_bits(bits)
+        pdu = MacPDU(
+            pdu_type=PDUType.MAC_BROADCAST,
+            encrypted=False,
+            address=None,
+            length=len(data),
+            data=data,
+            crc_ok=True,
+            extra={"broadcast_type": 0},
+        )
+        meta = parser.parse_call_metadata(pdu)
+        assert meta is not None
+        assert meta.call_type == "SYSINFO"
+        assert meta.mcc == 262 and meta.mnc == 1001
+        assert meta.location_area == 283
+        assert meta.main_carrier == 3612
+        assert parser.la == 283
+
+    def test_parse_broadcast_ignores_bad_crc_and_access_define(self):
+        parser = TetraProtocolParser()
+        data = bytes(15)
+        bad_crc = MacPDU(
+            pdu_type=PDUType.MAC_BROADCAST, encrypted=False, address=None,
+            length=15, data=data, crc_ok=False, extra={"broadcast_type": 0},
+        )
+        assert parser.parse_call_metadata(bad_crc) is None
+        access_define = MacPDU(
+            pdu_type=PDUType.MAC_BROADCAST, encrypted=False, address=None,
+            length=15, data=data, crc_ok=True, extra={"broadcast_type": 1},
+        )
+        assert parser.parse_call_metadata(access_define) is None

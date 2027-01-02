@@ -4405,6 +4405,18 @@ class ModernTetraGUI(QMainWindow):
 
         # Update Calls Table
         # Columns: Time, MCarrier, Carrier, Slot, CallID, Pri, Type, From, To, Mode
+        is_sysinfo = meta.get('call_type') in ("SYSINFO", "Broadcast") and not (
+            meta.get('source_ssi') or meta.get('dest_ssi') or meta.get('talkgroup_id')
+        )
+        if is_sysinfo:
+            key = (meta.get('mcc'), meta.get('mnc'), meta.get('location_area'), meta.get('main_carrier'))
+            seen = getattr(self, '_sysinfo_seen', None)
+            if seen is None:
+                seen = set()
+                self._sysinfo_seen = seen
+            if key in seen:
+                return
+            seen.add(key)
         if meta.get('call_type') or meta.get('source_ssi') or meta.get('dest_ssi') or meta.get('talkgroup_id'):
             row = self.calls_table.rowCount()
             self.calls_table.insertRow(row)
@@ -4416,7 +4428,10 @@ class ModernTetraGUI(QMainWindow):
                 mcarrier = self.freq_input.text()
             self.calls_table.setItem(row, 1, QTableWidgetItem(mcarrier)) # MCarrier
             
-            self.calls_table.setItem(row, 2, QTableWidgetItem(fmt(meta.get('channel')))) # Carrier
+            channel_val = meta.get('channel')
+            if is_sysinfo and meta.get('main_carrier') is not None:
+                channel_val = meta.get('main_carrier')
+            self.calls_table.setItem(row, 2, QTableWidgetItem(fmt(channel_val))) # Carrier
             self.calls_table.setItem(row, 3, QTableWidgetItem(fmt(frame.get('timeslot')))) # Slot
             self.calls_table.setItem(row, 4, QTableWidgetItem(fmt(meta.get('call_identifier')))) # CallID
             self.calls_table.setItem(row, 5, QTableWidgetItem(fmt(meta.get('priority')))) # Pri
@@ -4427,6 +4442,15 @@ class ModernTetraGUI(QMainWindow):
             to_val = fmt(meta.get('dest_ssi'))
             if not to_val and meta.get('talkgroup_id'):
                 to_val = f"TG:{meta['talkgroup_id']}"
+            if is_sysinfo:
+                parts = []
+                if meta.get('mcc') is not None:
+                    parts.append(f"MCC {meta['mcc']}")
+                if meta.get('mnc') is not None:
+                    parts.append(f"MNC {meta['mnc']}")
+                if meta.get('location_area') is not None:
+                    parts.append(f"LA {meta['location_area']}")
+                to_val = " ".join(parts)
             self.calls_table.setItem(row, 8, QTableWidgetItem(to_val)) # To
             
             mode = "Encrypted" if frame.get('encrypted') else "Clear"
