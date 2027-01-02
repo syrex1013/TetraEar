@@ -14,6 +14,9 @@ class TetraSignalValidator:
     # Valid MCC ranges (ITU-T E.212)
     VALID_MCC_MIN = 200  # Start of assigned MCCs
     VALID_MCC_MAX = 799  # End of commonly assigned MCCs
+    # TETRA encodes MNC on 14 bits (ETSI EN 300 392-2, MNC element = 14 bits)
+    VALID_MNC_MIN = 0
+    VALID_MNC_MAX = 16383
     
     # Common TETRA countries in Europe (for Poland/nearby)
     EUROPEAN_TETRA_MCCS = {
@@ -77,10 +80,10 @@ class TetraSignalValidator:
         else:
             reason = f"MCC {mcc} is valid"
         
-        # Validate MNC
-        if mnc is not None and mnc > 999:
-            confidence *= 0.5  # Reduce confidence for suspicious MNC
-            reason += f" but MNC {mnc} seems high"
+        # Validate MNC: TETRA carries a 14-bit MNC (0..16383), so values above
+        # the 3-digit GSM range are perfectly normal (e.g. 1001).
+        if mnc is not None and (mnc < self.VALID_MNC_MIN or mnc > self.VALID_MNC_MAX):
+            return (False, 0.0, f"MNC {mnc} out of TETRA range ({self.VALID_MNC_MIN}-{self.VALID_MNC_MAX})")
         
         # Track detected network
         self.detected_networks.add((mcc, mnc))
