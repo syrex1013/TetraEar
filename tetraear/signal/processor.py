@@ -131,55 +131,52 @@ class SignalProcessor:
             Demodulated symbols (0-3 mapping to bit pairs)
         """
         if len(samples) < 2:
+            self.symbol_confidence = np.array([], dtype=np.float32)
             return np.array([], dtype=np.uint8)
-        
+
+        samples = np.asarray(samples, dtype=np.complex128)
         # Normalize samples to prevent overflow
-        sample_power = np.abs(samples)
-        max_power = np.max(sample_power)
+        max_power = np.max(np.abs(samples))
         if max_power > 0:
             samples = samples / max_power
-        
-        # Differential detection: phase difference between consecutive symbols
-        symbols = []
-        confidences = []
-        prev_sample = samples[0]
-        
-        # TETRA π/4-DQPSK uses 8 constellation points at multiples of π/4
-        # Phase transitions are: ±π/4, ±3π/4
-        for sample in samples[1:]:
-            # Calculate differential phase: Δφ = arg(sample * conj(prev_sample))
-            diff = sample * np.conj(prev_sample)
-            phase_diff = np.angle(diff)
-            
-            # Normalize phase to [-π, π]
-            phase_diff = np.arctan2(np.imag(diff), np.real(diff))
-            
-            # Map phase difference to TETRA symbol according to spec
-            # Quantize to nearest valid phase transition
-            # Valid transitions: -3π/4, -π/4, +π/4, +3π/4
-            # Mapping to bits (MSB, LSB) for symbols_to_bits (val >> 1, val & 1):
-            # +π/4  -> Bits (0,0) -> Symbol 0
-            # +3π/4 -> Bits (0,1) -> Symbol 1
-            # -π/4  -> Bits (1,0) -> Symbol 2
-            # -3π/4 -> Bits (1,1) -> Symbol 3
-            
-            # Ideal phase transitions (π/4-DQPSK)
-            ideal_angles = np.array([np.pi/4, 3*np.pi/4, -np.pi/4, -3*np.pi/4])
-            # Normalize diff to [-pi, pi]
-            diffs = np.abs(np.angle(np.exp(1j * (phase_diff - ideal_angles))))
-            closest_idx = int(np.argmin(diffs))
-            symbol = [0, 1, 2, 3][closest_idx]
 
-            # Confidence: 1.0 when exactly on symbol, 0 at decision boundary
-            conf = 1.0 - (diffs[closest_idx] / (np.pi / 4))
-            conf = float(np.clip(conf, 0.0, 1.0))
-            
-            symbols.append(symbol)
-            confidences.append(conf)
-            prev_sample = sample
-        
-        self.symbol_confidence = np.array(confidences, dtype=np.float32)
-        return np.array(symbols, dtype=np.uint8)
+        # Differential detection: phase difference between consecutive symbols
+        diff = samples[1:] * np.conj(samples[:-1])
+
+        # Remove residual carrier frequency offset. For π/4-DQPSK the fourth
+        # power of the differential phase removes the data modulation
+        # (exp(j*4*±π/4) = exp(j*4*±3π/4) = -1), leaving -exp(j*4*δ).
+        # The remaining multiple of π/2 is resolved by the decoder's
+        # rotation search.
+        mean_rot = np.mean(diff ** 4) if len(diff) > 0 else 0.0
+        if abs(mean_rot) > 1e-12:
+            delta = np.angle(-mean_rot) / 4.0
+            diff = diff * np.exp(-1j * delta)
+
+        phase_diff = np.angle(diff)
+
+        # Map phase difference to TETRA symbol according to spec
+        # Valid transitions: -3π/4, -π/4, +π/4, +3π/4
+        # Mapping to bits (MSB, LSB) for symbols_to_bits (val >> 1, val & 1):
+        # +π/4  -> Bits (0,0) -> Symbol 0
+        # +3π/4 -> Bits (0,1) -> Symbol 1
+        # -π/4  -> Bits (1,0) -> Symbol 2
+        # -3π/4 -> Bits (1,1) -> Symbol 3
+        # ETSI EN 300 392-2 Table 5.1: +π/4 -> 00, +3π/4 -> 01,
+        # -π/4 -> 10, -3π/4 -> 11.
+        ideal_angles = np.array([np.pi/4, 3*np.pi/4, -np.pi/4, -3*np.pi/4])
+        diffs = np.abs(
+            np.angle(np.exp(1j * (phase_diff[:, None] - ideal_angles[None, :])))
+        )
+        closest_idx = np.argmin(diffs, axis=1)
+        symbols = closest_idx.astype(np.uint8)
+
+        # Confidence: 1.0 when exactly on symbol, 0 at decision boundary
+        best_diff = diffs[np.arange(len(closest_idx)), closest_idx]
+        confidences = np.clip(1.0 - best_diff / (np.pi / 4), 0.0, 1.0)
+
+        self.symbol_confidence = confidences.astype(np.float32)
+        return symbols
     
     def extract_symbols(self, samples, sample_rate=None):
         """
@@ -194,45 +191,51 @@ class SignalProcessor:
         """
         if len(samples) == 0:
             return np.array([], dtype=complex)
-        
+
         fs = sample_rate if sample_rate is not None else self.sample_rate
+        samples = np.asarray(samples)
+        if samples.ndim == 0 or len(samples) < 2:
+            return samples
+
+        ratio = fs / self.symbol_rate
+        sps = int(round(ratio))
+        if abs(ratio - sps) <= 1e-3 and sps > 1 and len(samples) >= 2 * sps:
+            # Oerder-Meyr timing estimation: the symbol clock appears at the
+            # symbol rate in |x|^2, so its first Fourier coefficient gives the
+            # fractional sampling instant.
+            power = np.abs(samples) ** 2
+            n = np.arange(len(power), dtype=np.float64)
+            c1 = np.sum((power - power.mean()) * np.exp(-2j * np.pi * n / sps))
+            tau = -np.angle(c1) * sps / (2 * np.pi)
+            if tau < 0:
+                tau += sps
+            positions = np.arange(tau, len(samples) - 1, sps)
+            if len(positions) > 0:
+                i0 = np.floor(positions).astype(int)
+                frac = positions - i0
+                return samples[i0] * (1 - frac) + samples[i0 + 1] * frac
+
+        # Fallback for non-integer samples-per-symbol rates: pick the phase
+        # with the highest average power.
         samples_per_symbol = int(fs / self.symbol_rate)
-        
-        # Downsample to symbol rate using decimation
-        if samples_per_symbol > 1:
-            # Simple timing recovery: Find the phase with maximum average power
-            # This helps align with the symbol centers (RRC pulse peaks)
-            best_phase = 0
-            max_power = -1
-            
-            # Check a few phases to find the best alignment
-            # We don't need to check every sample, just enough to find the peak
-            step = max(1, samples_per_symbol // 8)
-            
-            for phase in range(0, samples_per_symbol, step):
-                # Extract symbols at this phase
-                num_symbols = (len(samples) - phase) // samples_per_symbol
-                if num_symbols <= 0:
-                    continue
-                    
-                indices = phase + np.arange(num_symbols) * samples_per_symbol
-                phase_samples = samples[indices]
-                
-                # Calculate average power for this phase
-                power = np.mean(np.abs(phase_samples)**2)
-                
-                if power > max_power:
-                    max_power = power
-                    best_phase = phase
-            
-            # Extract using the best phase
-            num_symbols = (len(samples) - best_phase) // samples_per_symbol
-            indices = best_phase + np.arange(num_symbols) * samples_per_symbol
-            symbols = samples[indices]
-        else:
-            symbols = samples
-        
-        return symbols
+        if samples_per_symbol <= 1:
+            return samples
+
+        best_phase = 0
+        max_power = -1.0
+        for phase in range(samples_per_symbol):
+            num_symbols = (len(samples) - phase) // samples_per_symbol
+            if num_symbols <= 0:
+                continue
+            indices = phase + np.arange(num_symbols) * samples_per_symbol
+            power = float(np.mean(np.abs(samples[indices]) ** 2))
+            if power > max_power:
+                max_power = power
+                best_phase = phase
+
+        num_symbols = (len(samples) - best_phase) // samples_per_symbol
+        indices = best_phase + np.arange(num_symbols) * samples_per_symbol
+        return samples[indices]
     
     def process(self, samples, freq_offset=0):
         """
@@ -286,9 +289,20 @@ class SignalProcessor:
         # Apply frequency correction if needed
         if freq_offset != 0:
             samples = self.frequency_shift(samples, freq_offset, sample_rate=current_rate)
+
+        # Refine the carrier frequency before matched filtering: the AFC in
+        # the UI is derived from a short FFT and can be off by a few kHz,
+        # which would push part of the signal out of the RRC passband.
+        residual_offset = self.estimate_frequency_offset(samples, current_rate)
+        if abs(residual_offset) > 100:
+            samples = self.frequency_shift(samples, residual_offset, sample_rate=current_rate)
         
-        # Filter signal to isolate TETRA channel (25 kHz bandwidth)
-        filtered = self.filter_signal(samples, bandwidth=25000, sample_rate=current_rate)
+        # Matched filter: root-raised-cosine (roll-off 0.35) at the TETRA
+        # symbol rate, falling back to the channel low-pass filter when the
+        # sample rate is not an integer multiple of the symbol rate.
+        filtered = self.apply_matched_filter(samples, sample_rate=current_rate)
+        if filtered is samples:
+            filtered = self.filter_signal(samples, bandwidth=25000, sample_rate=current_rate)
         
         # Extract symbols at symbol rate (18 kHz)
         symbols = self.extract_symbols(filtered, sample_rate=current_rate)
@@ -298,6 +312,68 @@ class SignalProcessor:
         demodulated = self.demodulate_dqpsk(symbols)
         
         return demodulated
+
+    def estimate_frequency_offset(self, samples, sample_rate=None, max_offset=25000.0):
+        """Estimate the spectral centre of the signal inside the TETRA channel.
+
+        Returns the frequency offset in Hz that should be removed. Returns 0
+        when no significant signal is present.
+        """
+        if samples is None or len(samples) < 64:
+            return 0.0
+        fs = sample_rate if sample_rate is not None else self.sample_rate
+        n = min(len(samples), 16384)
+        segment = np.asarray(samples[:n], dtype=np.complex128)
+        window = np.hanning(n)
+        spectrum = np.fft.fftshift(np.fft.fft(segment * window))
+        power = np.abs(spectrum) ** 2
+        freqs = np.fft.fftshift(np.fft.fftfreq(n, 1.0 / fs))
+        band = np.abs(freqs) <= max_offset
+        band_power = power[band]
+        if band_power.size == 0:
+            return 0.0
+        noise = np.percentile(band_power, 20)
+        weights = band_power - noise
+        weights[weights < 0] = 0.0
+        total = float(np.sum(weights))
+        if total <= 0:
+            return 0.0
+        centroid = float(np.sum(freqs[band] * weights) / total)
+        return centroid
+
+    def apply_matched_filter(self, samples, sample_rate=None, alpha=0.35, span=8):
+        """Apply a root-raised-cosine matched filter at the symbol rate."""
+        fs = sample_rate if sample_rate is not None else self.sample_rate
+        ratio = fs / self.symbol_rate
+        sps = int(round(ratio))
+        if len(samples) < 2 or sps < 2 or abs(ratio - sps) > 1e-3:
+            return samples
+        taps = self._rrc_taps(sps, alpha, span)
+        if len(samples) < len(taps):
+            return samples
+        return np.convolve(samples, taps, mode="same")
+
+    def _rrc_taps(self, sps, alpha=0.35, span=8):
+        key = (sps, alpha, span)
+        cache = getattr(self, "_rrc_tap_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        n = np.arange(-span * sps, span * sps + 1, dtype=np.float64)
+        x = n / sps
+        taps = np.empty_like(x)
+        for i, xx in enumerate(x):
+            if abs(xx) < 1e-12:
+                taps[i] = 1.0
+                continue
+            num = np.sin(np.pi * xx * (1 - alpha)) + 4 * alpha * xx * np.cos(np.pi * xx * (1 + alpha))
+            den = np.pi * xx * (1 - (4 * alpha * xx) ** 2)
+            if abs(den) < 1e-12:
+                taps[i] = 4 * alpha / np.pi
+            else:
+                taps[i] = num / den
+        taps /= np.sqrt(np.sum(taps ** 2))
+        self._rrc_tap_cache = (key, taps)
+        return taps
 
     def _fir_filter(self, samples, cutoff_hz, sample_rate):
         """Simple FIR low-pass filter fallback when SciPy is unavailable."""

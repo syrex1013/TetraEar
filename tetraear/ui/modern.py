@@ -181,12 +181,13 @@ from PyQt6.QtWidgets import (
     QProgressBar, QSlider, QFileDialog, QMessageBox, QSplitter, QFrame,
     QScrollArea, QSizePolicy, QHeaderView, QDialog
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSize, QRect, QObject
-from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QLinearGradient, QPen, QBrush, QPixmap, QImage, QPainterPath, QIcon
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, pyqtSlot, QSize, QRect, QObject, QPointF
+from PyQt6.QtGui import QFont, QColor, QPalette, QPainter, QPen, QBrush, QPixmap, QImage, QPainterPath, QIcon, QPolygonF
 
 import numpy as np
 import sounddevice as sd
-from scipy.signal import resample
+from math import gcd
+from scipy.signal import resample, resample_poly
 import subprocess
 import tempfile
 
@@ -332,6 +333,7 @@ class SettingsManager:
         "auto_decrypt": True,
         "monitor_audio": False,
         "monitor_raw": False,
+        "bias_tee": False,
         "gain": 50.0,
         "sample_rate": 2.4e6,
         "last_frequency": 390.865,
@@ -476,6 +478,18 @@ class SettingsDialog(QDialog):
         audio_group.setLayout(audio_layout)
         layout.addWidget(audio_group)
         
+        # SDR Settings
+        sdr_group = QGroupBox("SDR")
+        sdr_layout = QVBoxLayout()
+        
+        self.bias_tee_cb = QCheckBox("Enable 5V Bias-T on antenna port")
+        self.bias_tee_cb.setChecked(bool(self.settings.get("bias_tee", False)))
+        self.bias_tee_cb.setToolTip("Feed 5V to an external LNA/amplifier through the antenna port.")
+        sdr_layout.addWidget(self.bias_tee_cb)
+        
+        sdr_group.setLayout(sdr_layout)
+        layout.addWidget(sdr_group)
+        
         # Appearance Settings
         app_group = QGroupBox("Appearance")
         app_layout = QVBoxLayout()
@@ -505,6 +519,7 @@ class SettingsDialog(QDialog):
     def save_settings(self):
         self.settings.set("save_silence", self.save_silence_cb.isChecked())
         self.settings.set("export_mp3", self.export_mp3_cb.isChecked())
+        self.settings.set("bias_tee", self.bias_tee_cb.isChecked())
         self.settings.set("audio_device", self.audio_device_combo.currentData())
         self.settings.set("theme", self.theme_combo.currentText())
         self.settings.save()
@@ -654,7 +669,7 @@ class WaterfallWidget(QWidget):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(400)
+        self.setMinimumHeight(160)
         self.waterfall_data = deque(maxlen=200)  # Keep for resizing
         self.freq_min = 390.0
         self.freq_max = 392.0
@@ -910,6 +925,8 @@ class WaterfallWidget(QWidget):
     
     def set_tuned_frequency(self, freq_mhz):
         """Set tuned frequency for display."""
+        if self.tuned_freq is not None and abs(self.tuned_freq - freq_mhz) < 1e-9:
+            return
         self.tuned_freq = freq_mhz
         self.view_center = freq_mhz
         self.update_view_range()
@@ -1080,6 +1097,39 @@ class WaterfallWidget(QWidget):
         except Exception:
             pass
     
+    def _draw_trace_fill(self, painter, xs, ys, x, y, width, height):
+        """Fill the area under the spectrum trace with a subtle vertical gradient.
+
+        Builds the translucent area as an RGBA image (one numpy pass) instead of
+        a QPainterPath fill, which is orders of magnitude slower for large
+        polygons in the raster engine.
+        """
+        if width <= 0 or height <= 0 or len(xs) == 0:
+            return
+        try:
+            cols = np.clip(np.asarray(xs, dtype=np.float64) - x, 0, width - 1).astype(np.int32)
+            rows = np.clip(np.asarray(ys, dtype=np.float64) - y, 0, height).astype(np.int32)
+            # Topmost trace pixel per screen column; untouched columns stay empty.
+            y_top = np.full(width, height, dtype=np.int32)
+            valid = (cols >= 0) & (cols < width)
+            np.minimum.at(y_top, cols[valid], rows[valid])
+
+            row_idx = np.arange(height, dtype=np.int32)[:, None]
+            mask = row_idx >= y_top[None, :]
+
+            t = np.linspace(0.0, 1.0, height, dtype=np.float64)
+            alpha = np.where(mask, (50.0 - 40.0 * t)[:, None], 0.0)
+            rgba = np.zeros((height, width, 4), dtype=np.uint8)
+            rgba[:, :, 0] = 0
+            rgba[:, :, 1] = (100.0 - 50.0 * t)[:, None].astype(np.uint8)
+            rgba[:, :, 2] = (255.0 - 105.0 * t)[:, None].astype(np.uint8)
+            rgba[:, :, 3] = np.clip(alpha, 0, 255).astype(np.uint8)
+
+            img = QImage(rgba.tobytes(), width, height, width * 4, QImage.Format.Format_RGBA8888)
+            painter.drawImage(int(x), int(y), img)
+        except Exception:
+            pass
+
     def _draw_spectrum_analyzer(self, painter, x, y, width, height):
         """Draw spectrum analyzer (top section) - SDR# style."""
         # Background for spectrum - BLACK
@@ -1134,50 +1184,57 @@ class WaterfallWidget(QWidget):
         
         # Draw spectrum trace (Filled Blue + White Outline)
         if self.current_fft is not None and len(self.current_fft) > 0 and len(self.current_freqs) > 0:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            
-            path = QPainterPath()
-            # Start at bottom left
-            path.moveTo(x, y + height)
-            
-            # Trace points
-            for i in range(len(self.current_fft)):
-                if i >= len(self.current_freqs):
-                    break
-                freq = self.current_freqs[i]
-                power = self.current_fft[i]
-                
+            freqs = np.asarray(self.current_freqs, dtype=np.float64)
+            powers = np.asarray(self.current_fft, dtype=np.float64)
+            n = min(len(freqs), len(powers))
+            freqs = freqs[:n]
+            powers = powers[:n]
+
+            if freq_range > 0:
+                visible = (freqs >= self.freq_min) & (freqs <= self.freq_max)
+                freqs = freqs[visible]
+                powers = powers[visible]
+
+            if len(freqs) >= 2:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
                 if freq_range > 0:
-                    x_pos = x + int(((freq - self.freq_min) / freq_range) * width)
+                    xs = x + (freqs - self.freq_min) / freq_range * width
                 else:
-                    x_pos = x + int((i / len(self.current_fft)) * width)
-                
+                    xs = x + np.linspace(0.0, float(width), len(freqs))
+
                 if power_range > 0:
-                    normalized = (power - self.power_min) / power_range
-                    # Clamp to view
-                    normalized = max(0, min(1, normalized))
-                    y_pos = y + int((1 - normalized) * height)
+                    normalized = np.clip((powers - self.power_min) / power_range, 0.0, 1.0)
+                    ys = y + (1.0 - normalized) * height
                 else:
-                    y_pos = y + height
-                
-                path.lineTo(x_pos, y_pos)
-            
-            # End at bottom right
-            path.lineTo(x + width, y + height)
-            path.closeSubpath()
-            
-            # Fill with gradient (Blue to Transparent) - Subtle
-            gradient = QLinearGradient(x, y, x, y + height)
-            gradient.setColorAt(0, QColor(0, 100, 255, 50))  # Very transparent
-            gradient.setColorAt(1, QColor(0, 50, 150, 10))
-            painter.fillPath(path, gradient)
-            
-            # Draw outline (White) - Thinner, crisper
-            pen = QPen(QColor(255, 255, 255), 1.0)
-            painter.setPen(pen)
-            painter.drawPath(path)
-            
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                    ys = np.full(len(freqs), float(y + height))
+
+                # Keep at most one point per pixel column so wide FFTs stay cheap to draw.
+                if len(xs) > width * 2:
+                    step = int(np.ceil(len(xs) / (width * 2)))
+                    xs = xs[::step]
+                    ys = ys[::step]
+
+                path = QPainterPath()
+                # Start at bottom left
+                path.moveTo(float(x), float(y + height))
+                path.addPolygon(QPolygonF([QPointF(float(px), float(py)) for px, py in zip(xs, ys)]))
+                # End at bottom right
+                path.lineTo(float(x + width), float(y + height))
+                path.closeSubpath()
+
+                # Fill with gradient (Blue to Transparent) - Subtle.
+                # QPainter.fillPath() is extremely slow on large polygons (hundreds
+                # of ms for ~1000 vertices), so the translucent area is rendered
+                # once per paint as a small RGBA image instead.
+                self._draw_trace_fill(painter, xs, ys, x, y, width, height)
+
+                # Draw outline (White) - Thinner, crisper
+                pen = QPen(QColor(255, 255, 255), 1.0)
+                painter.setPen(pen)
+                painter.drawPath(path)
+
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         
         # Draw tuned frequency marker and bandwidth lines (Red)
         if self.tuned_freq is not None and freq_range > 0:
@@ -1371,7 +1428,7 @@ class ScannerDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Frequency Scanner")
-        self.setMinimumSize(800, 600)
+        self.setMinimumSize(640, 480)
         self.resize(900, 700)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowCloseButtonHint | Qt.WindowType.WindowMinMaxButtonsHint)
         self.init_ui()
@@ -1782,6 +1839,28 @@ class ScannerDialog(QDialog):
         self.results_table.setItem(row, 2, status_item)
 
 
+_NON_VOICE_FRAME_TYPES = ("MAC-BROADCAST", "BBK", "SB1", "SB2")
+
+
+def is_voice_candidate_frame(frame: dict) -> bool:
+    """Only spend codec subprocess work (cdecoder+sdecoder) on plausible voice frames.
+
+    A frame qualifies when the lower MAC already produced codec input for a
+    traffic burst, or when it is a CRC-valid / voice-typed block. Noise-driven
+    false bursts without valid CRC are rejected here so they never spawn the
+    codec executables.
+    """
+    frame_type = str(frame.get("type_name") or frame.get("type") or "")
+    if frame_type in _NON_VOICE_FRAME_TYPES:
+        return False
+    return bool(
+        frame.get("codec_input") is not None
+        or frame.get("has_voice") is True
+        or frame_type.upper() in ("TCH", "MAC-FRAG")
+        or frame.get("crc_ok")
+    )
+
+
 class CaptureThread(QThread):
     """Thread for RTL-SDR capture - simplified to avoid parse errors."""
     
@@ -1793,6 +1872,7 @@ class CaptureThread(QThread):
     error_occurred = pyqtSignal(str)
     status_update = pyqtSignal(str)
     spectrum_update = pyqtSignal(np.ndarray, np.ndarray)
+    sample_rate_changed = pyqtSignal(float)
     
     def __init__(self):
         super().__init__()
@@ -1806,9 +1886,20 @@ class CaptureThread(QThread):
         self.gain = 50  # Default gain per user specification
         self.auto_decrypt = True
         self.monitor_raw = False  # New flag
+        self.bias_tee = False
         self.pending_freq = None
         self.last_signal_time = 0
         self.encryption_keys = []  # List of keys for bruteforce
+        # CaptureThread uses self.tch_assembler in the voice-decode path
+        # but never created it here, so every voice frame raised
+        # AttributeError. Initialise it so the TCH path is used when
+        # available (falls back to None if the assembler is unavailable).
+        self.tch_assembler = None
+        try:
+            from tetraear.audio.tch import TchFrameAssembler
+            self.tch_assembler = TchFrameAssembler()
+        except Exception:
+            self.tch_assembler = None
         
     def set_keys(self, keys):
         """Set encryption keys for bruteforce attempts."""
@@ -1819,6 +1910,12 @@ class CaptureThread(QThread):
         
     def set_monitor_raw(self, enabled):
         self.monitor_raw = enabled
+
+    def set_bias_tee(self, enabled):
+        """Enable/disable the RTL-SDR 5V bias tee."""
+        self.bias_tee = bool(enabled)
+        if self.capture:
+            self.capture.set_bias_tee(self.bias_tee)
         
     def set_frequency(self, freq):
         """Set tuning frequency."""
@@ -1845,13 +1942,15 @@ class CaptureThread(QThread):
         rate = closest_rate
         
         self.sample_rate = rate
+        self.sample_rate_changed.emit(rate)
         if self.capture and self.capture.sdr:
             try:
                 # RTL-SDR requires restart for sample rate change usually, but let's try
                 self.capture.sdr.sample_rate = rate
+                self.capture.sample_rate = rate
                 if self.processor:
                     self.processor.sample_rate = rate
-                self.status_update.emit(f"Sample rate set to {rate/1e6:.1f} MHz")
+                self.status_update.emit(f"Sample rate set to {rate/1e6:.3f} MHz")
             except Exception as e:
                 self.error_occurred.emit(f"Failed to set sample rate: {e}")
     
@@ -1860,9 +1959,15 @@ class CaptureThread(QThread):
         import time
         self.running = True
         last_spectrum_update = 0
-        spectrum_update_interval = 0.005  # ~200 Hz (5ms) for ultra-fast updates
+        spectrum_update_interval = 0.04  # ~25 Hz is smooth and leaves the UI thread responsive
         last_status_update = 0
         status_update_interval = 0.1  # 10 Hz for status updates
+
+        # FFT helpers are constant for a given sample rate: build them once.
+        n_fft = 2048
+        fft_window = None
+        fft_freqs = None
+        fft_rate = None
         
         try:
             self.status_update.emit("Initializing RTL-SDR...")
@@ -1870,12 +1975,24 @@ class CaptureThread(QThread):
             self.capture = RTLCapture(
                 frequency=self.frequency,
                 sample_rate=self.sample_rate,
-                gain=self.gain
+                gain=self.gain,
+                bias_tee=self.bias_tee
             )
             
             if not self.capture.open():
                 self.error_occurred.emit("Failed to open RTL-SDR")
                 return
+            
+            # RTLCapture may round the requested rate to one the SDR supports.
+            # The DSP must run at the rate actually applied to the device.
+            actual_rate = self.capture.sample_rate
+            if abs(actual_rate - self.sample_rate) > 1.0:
+                logger.warning(
+                    "Requested sample rate %.3f MHz, SDR runs at %.3f MHz - syncing DSP to actual rate",
+                    self.sample_rate / 1e6, actual_rate / 1e6,
+                )
+            self.sample_rate = actual_rate
+            self.sample_rate_changed.emit(actual_rate)
             
             self.processor = SignalProcessor(sample_rate=self.sample_rate)
             self.decoder = TetraDecoder(auto_decrypt=self.auto_decrypt)
@@ -1890,7 +2007,9 @@ class CaptureThread(QThread):
              
             self.voice_processor = VoiceProcessor()
             
-            self.status_update.emit(f"✓ Started - {self.frequency/1e6:.3f} MHz")
+            self.status_update.emit(
+                f"✓ Started - {self.frequency/1e6:.3f} MHz @ {self.sample_rate/1e6:.3f} MHz"
+            )
             
             while self.running:
                 try:
@@ -1919,15 +2038,17 @@ class CaptureThread(QThread):
                     
                     # Compute spectrum with proper windowing
                     # Use a fixed FFT size for consistent display resolution
-                    n_fft = 2048
                     if len(samples) >= n_fft:
                         # Take a slice for spectrum analysis
                         fft_samples = samples[:n_fft]
-                        window = np.hanning(n_fft)
+                        if fft_window is None or fft_rate != self.sample_rate:
+                            fft_window = np.hanning(n_fft)
+                            fft_freqs = np.fft.fftshift(np.fft.fftfreq(n_fft, 1/self.sample_rate))
+                            fft_rate = self.sample_rate
                         
                         # Compute FFT
-                        fft = np.fft.fftshift(np.fft.fft(fft_samples * window))
-                        freqs = np.fft.fftshift(np.fft.fftfreq(n_fft, 1/self.sample_rate))
+                        fft = np.fft.fftshift(np.fft.fft(fft_samples * fft_window))
+                        freqs = fft_freqs
                         
                         # Power in dBFS (normalized)
                         # 20*log10(abs(fft)/N) gives dB relative to full scale sine wave
@@ -1937,7 +2058,7 @@ class CaptureThread(QThread):
                         # Shift to actual frequency
                         freqs_actual = freqs + self.frequency
                         
-                        # Throttle spectrum updates to ~60 Hz for live feel
+                        # Throttle spectrum updates so the UI thread keeps up
                         current_time = time.time()
                         if current_time - last_spectrum_update >= spectrum_update_interval:
                             self.spectrum_update.emit(freqs_actual, power)
@@ -2068,7 +2189,7 @@ class CaptureThread(QThread):
                                 else:
                                     frames = self.decoder.decode(
                                         demodulated,
-                                        confidences=getattr(self.signal_processor, "symbol_confidence", None),
+                                        confidences=getattr(self.processor, "symbol_confidence", None),
                                     )
                                     # Log when frames are found (but limit logging frequency)
                                     if len(frames) > 0:
@@ -2094,9 +2215,7 @@ class CaptureThread(QThread):
                                             pdu_type = str(mac_pdu.get('type', ''))
                                             is_encrypted = frame.get('encrypted', False)
                                             
-                                            # Voice candidates: attempt on any non-broadcast burst.
-                                            # Some traffic bursts are misclassified without full FEC decode.
-                                            is_voice_candidate = frame.get('type_name') != 'MAC-BROADCAST'
+                                            is_voice_candidate = is_voice_candidate_frame(frame)
                                             
                                             if is_voice_candidate:
                                                 # Extract raw bits from the frame
@@ -2131,7 +2250,7 @@ class CaptureThread(QThread):
 
                                                 # Fallback to symbol-based extraction for legacy paths.
                                                 if codec_input is None and hasattr(self, 'demodulated_symbols') and self.demodulated_symbols is not None:
-                                                    if self.tch_assembler:
+                                                    if getattr(self, "tch_assembler", None):
                                                         codec_input = self.tch_assembler.add_burst(self.demodulated_symbols, frame.get('position'))
                                                     else:
                                                         codec_input = self._extract_voice_slot_from_symbols(frame, self.demodulated_symbols, self.samples_per_symbol)
@@ -2412,13 +2531,89 @@ class CaptureThread(QThread):
                 logger.debug(f"Error stopping raw audio recording: {e}")
 
 
+VOICE_SAMPLE_RATE = 8000
+RAW_MONITOR_SAMPLE_RATE = 48000
+AUDIO_FALLBACK_RATES = (48000, 44100, 96000, 32000, 16000, 8000)
+
+
+def resample_audio(data, src_rate, dst_rate):
+    """Resample a mono signal from src_rate to dst_rate (float32 out)."""
+    arr = np.asarray(data, dtype=np.float32).ravel()
+    if arr.size == 0 or src_rate <= 0 or dst_rate <= 0 or int(src_rate) == int(dst_rate):
+        return arr
+    g = gcd(int(src_rate), int(dst_rate))
+    up = int(dst_rate) // g
+    down = int(src_rate) // g
+    if up > 2000 or down > 2000 or arr.size < 2:
+        n_out = max(1, int(round(arr.size * float(dst_rate) / float(src_rate))))
+        x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        return np.interp(x_new, x_old, arr).astype(np.float32)
+    try:
+        return resample_poly(arr, up, down, padtype="line").astype(np.float32)
+    except TypeError:
+        return resample_poly(arr, up, down).astype(np.float32)
+
+
+def query_output_samplerate(device):
+    """Return the default samplerate reported for an output device, or None."""
+    try:
+        info = sd.query_devices(device, "output")
+        rate = info["default_samplerate"] if isinstance(info, dict) else info.default_samplerate
+        rate = float(rate)
+        if rate > 0:
+            return int(round(rate))
+    except Exception:
+        pass
+    return None
+
+
+def candidate_sample_rates(device):
+    """Device default rate first, then common rates as fallbacks."""
+    rates = []
+    preferred = query_output_samplerate(device)
+    if preferred:
+        rates.append(preferred)
+    for rate in AUDIO_FALLBACK_RATES:
+        if rate not in rates:
+            rates.append(rate)
+    return rates
+
+
+def open_output_stream(device):
+    """Open and start a mono float32 OutputStream at a rate the device accepts.
+
+    Returns (stream, rate, error); stream is None on failure with error set.
+    """
+    last_error = None
+    for rate in candidate_sample_rates(device):
+        stream = None
+        try:
+            stream = sd.OutputStream(
+                samplerate=rate,
+                channels=1,
+                dtype="float32",
+                device=device,
+            )
+            stream.start()
+            return stream, rate, None
+        except Exception as e:
+            last_error = e
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+    return None, None, last_error
+
+
 class ModernTetraGUI(QMainWindow):
     """Modern TETRA decoder GUI."""
     
     def __init__(self):
         super().__init__()
         self.setWindowTitle("TetraEar - Professional TETRA Decoder v2.3")
-        self.setGeometry(100, 100, 1600, 1100)
+        self._apply_adaptive_geometry()
         
         # Set application icon
         self.set_app_icon()
@@ -2532,6 +2727,9 @@ class ModernTetraGUI(QMainWindow):
         self.auto_decrypt_cb.setChecked(s.get("auto_decrypt", True))
         self.hear_voice_cb.setChecked(s.get("monitor_audio", True))
         self.monitor_raw_cb.setChecked(s.get("monitor_raw", False))
+        self.bias_tee_cb.blockSignals(True)
+        self.bias_tee_cb.setChecked(bool(s.get("bias_tee", False)))
+        self.bias_tee_cb.blockSignals(False)
         
         # Update presets
         self.update_presets()
@@ -2547,8 +2745,10 @@ class ModernTetraGUI(QMainWindow):
         """Open settings dialog."""
         dlg = SettingsDialog(self.settings_manager, self)
         if dlg.exec():
-            # Apply settings immediately if needed
-            pass
+            # Keep the in-window option in sync (its handler applies it live).
+            bias_tee = bool(self.settings_manager.get("bias_tee", False))
+            if self.bias_tee_cb.isChecked() != bias_tee:
+                self.bias_tee_cb.setChecked(bias_tee)
 
     def save_current_freq(self):
         """Open save frequency dialog."""
@@ -2564,6 +2764,21 @@ class ModernTetraGUI(QMainWindow):
         """Show about dialog with banner."""
         dlg = AboutDialog(self)
         dlg.exec()
+
+    def _apply_adaptive_geometry(self) -> None:
+        """Size the window to the available screen so it fits below 1920x1080."""
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1600, 1100)
+
+        width = min(1600, max(640, int(avail.width() * 0.92)))
+        height = min(1100, max(480, int(avail.height() * 0.92)))
+
+        self.setMinimumSize(min(900, width), min(640, height))
+        self.resize(width, height)
+        self.move(
+            avail.x() + max(0, (avail.width() - width) // 2),
+            avail.y() + max(0, (avail.height() - height) // 2),
+        )
 
     def set_app_icon(self):
         """Load and set application icon from assets folder."""
@@ -2631,19 +2846,28 @@ class ModernTetraGUI(QMainWindow):
         main_splitter.setChildrenCollapsible(False)
         self._main_splitter = main_splitter
         
-        # Top controls - with proper size policy
+        # Top controls - scrollable so the window still fits on small screens
         control_panel = self.create_control_panel()
-        control_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        control_panel.setMinimumHeight(300)
+        control_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._control_panel = control_panel
-        main_splitter.addWidget(control_panel)
+
+        control_scroll = QScrollArea()
+        control_scroll.setWidgetResizable(True)
+        control_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        control_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        control_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        control_scroll.setWidget(control_panel)
+        control_scroll.setMinimumHeight(180)
+        control_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._control_scroll = control_scroll
+        main_splitter.addWidget(control_scroll)
         
         # Waterfall spectrum - with proportional sizing
         spectrum_group = QGroupBox("Spectrum Analyzer")
         spectrum_layout = QVBoxLayout()
         spectrum_layout.setContentsMargins(5, 5, 5, 5)
         self.waterfall = WaterfallWidget()
-        self.waterfall.setMinimumHeight(200)
+        self.waterfall.setMinimumHeight(140)
         self.waterfall.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         spectrum_layout.addWidget(self.waterfall)
         spectrum_group.setLayout(spectrum_layout)
@@ -2684,7 +2908,7 @@ class ModernTetraGUI(QMainWindow):
         stats_widget = self.create_stats_tab()
         tabs.addTab(stats_widget, "📊 Statistics")
         
-        tabs.setMinimumHeight(200)
+        tabs.setMinimumHeight(140)
         main_splitter.addWidget(tabs)
         
         # Set initial sizes after layout is realized (make sure the full control panel is visible).
@@ -2712,17 +2936,14 @@ class ModernTetraGUI(QMainWindow):
         if total_h <= 0:
             total_h = self.height()
 
-        # Aim to show all top control groups without scrolling.
+        # Show all top control groups when there is room, never more than 60% of the height.
         control_hint = control_panel.sizeHint().height()
-        control_target = min(max(control_hint + 40, 520), int(total_h * 0.62))
+        control_target = min(control_hint + 8, max(160, int(total_h * 0.60)))
 
-        # Keep spectrum and tabs usable too.
-        spectrum_min = 220
-        tabs_min = 260
+        # Keep spectrum and tabs usable at any resolution.
         remaining = max(0, total_h - control_target)
-
-        spectrum_target = max(spectrum_min, int(remaining * 0.45))
-        tabs_target = max(tabs_min, remaining - spectrum_target)
+        spectrum_target = max(120, int(remaining * 0.45))
+        tabs_target = max(120, remaining - spectrum_target)
 
         splitter.setSizes([control_target, spectrum_target, tabs_target])
     
@@ -2952,6 +3173,12 @@ class ModernTetraGUI(QMainWindow):
         self.monitor_raw_cb.setToolTip("Listen to raw FM demodulated audio (debug)")
         self.monitor_raw_cb.toggled.connect(self.on_monitor_raw_toggled)
         options_layout.addWidget(self.monitor_raw_cb)
+        
+        self.bias_tee_cb = QCheckBox("⚡ Bias-T (5V)")
+        self.bias_tee_cb.setChecked(False)
+        self.bias_tee_cb.setToolTip("Feed 5V power to an external LNA/amplifier through the antenna port")
+        self.bias_tee_cb.toggled.connect(self.on_bias_tee_toggled)
+        options_layout.addWidget(self.bias_tee_cb)
         
         options_group.setLayout(options_layout)
         middle_col.addWidget(options_group)
@@ -3558,6 +3785,17 @@ class ModernTetraGUI(QMainWindow):
             if getattr(self.capture_thread, "decoder", None):
                 self.capture_thread.decoder.auto_decrypt = bool(checked)
 
+    def on_bias_tee_toggled(self, checked):
+        """Handle Bias-T toggle."""
+        try:
+            self.settings_manager.set("bias_tee", bool(checked))
+            self.settings_manager.save()
+        except Exception as exc:
+            logger.debug("Failed to persist bias_tee setting: %s", exc)
+        if self.capture_thread:
+            self.capture_thread.set_bias_tee(bool(checked))
+        self.log(f"Bias-T {'enabled' if checked else 'disabled'}")
+
     def on_preset_changed(self, text):
         """Handle frequency preset."""
         # Extract frequency from text "390.000 MHz - Label"
@@ -3674,6 +3912,19 @@ class ModernTetraGUI(QMainWindow):
         # Update capture thread if running
         if hasattr(self, 'capture_thread') and self.capture_thread and self.capture_thread.isRunning():
             self.capture_thread.set_sample_rate(self.sample_rate)
+
+    def on_actual_sample_rate_changed(self, rate_hz):
+        """Reflect the sample rate actually applied to the SDR in the UI."""
+        self.sample_rate = rate_hz
+        if not hasattr(self, 'valid_sample_rates') or not hasattr(self, 'sample_rate_slider'):
+            return
+        for idx, mhz in enumerate(self.valid_sample_rates):
+            if abs(mhz * 1e6 - rate_hz) < 1.0:
+                self.sample_rate_slider.blockSignals(True)
+                self.sample_rate_slider.setValue(idx)
+                self.sample_rate_slider.blockSignals(False)
+                self.sample_rate_label.setText(f"{mhz:.3f} MHz")
+                break
     
     def on_zoom_changed(self, value):
         """Handle zoom slider change."""
@@ -3824,9 +4075,11 @@ class ModernTetraGUI(QMainWindow):
             
             # Get sample rate from slider
             if hasattr(self, 'sample_rate_slider'):
-                # Value 0 = 1.8 MHz, value 82 = 10.0 MHz
                 slider_value = self.sample_rate_slider.value()
-                sample_rate = (1.8 + slider_value * 0.1) * 1e6
+                if hasattr(self, 'valid_sample_rates') and slider_value < len(self.valid_sample_rates):
+                    sample_rate = self.valid_sample_rates[slider_value] * 1e6
+                else:
+                    sample_rate = 2.4e6  # Default per TETRA spec
             else:
                 sample_rate = 2.4e6  # Default per TETRA spec
             
@@ -3836,6 +4089,7 @@ class ModernTetraGUI(QMainWindow):
             self.capture_thread.sample_rate = sample_rate
             self.capture_thread.auto_decrypt = self.auto_decrypt_cb.isChecked()
             self.capture_thread.set_monitor_raw(self.monitor_raw_cb.isChecked())
+            self.capture_thread.set_bias_tee(self.bias_tee_cb.isChecked())
             if self.encryption_keys:
                 self.capture_thread.set_keys(self.encryption_keys)
             
@@ -3844,6 +4098,7 @@ class ModernTetraGUI(QMainWindow):
             self.capture_thread.frame_decoded.connect(self.on_frame)
             self.capture_thread.error_occurred.connect(self.on_error)
             self.capture_thread.status_update.connect(self.on_status)
+            self.capture_thread.sample_rate_changed.connect(self.on_actual_sample_rate_changed)
             self.capture_thread.spectrum_update.connect(self.on_spectrum)
             self.capture_thread.raw_audio_data.connect(self.on_raw_audio)
             self.capture_thread.voice_audio_data.connect(self.on_voice_audio)
@@ -3959,27 +4214,76 @@ class ModernTetraGUI(QMainWindow):
         )
     
     def init_audio(self):
-        """Initialize audio stream."""
+        """Initialize audio stream at a sample rate the selected device supports."""
+        self.audio_stream = None
+        self.audio_stream_rate = None
+        device = None
         try:
             device = self.settings_manager.get("audio_device", None)
-            self.audio_stream = sd.OutputStream(
-                samplerate=8000,  # TETRA voice is usually 8kHz
-                channels=1,
-                dtype='float32',
-                device=device
+        except Exception:
+            pass
+        stream, rate, error = open_output_stream(device)
+        if stream is None and device is not None:
+            audio_logger.warning(
+                "Audio device %s unusable (%s); falling back to default output device",
+                device, error,
             )
-            self.audio_stream.start()
+            stream, rate, error = open_output_stream(None)
+        if stream is None:
+            audio_logger.warning("Audio init failed: %s", error)
+            if not getattr(self, '_audio_init_warned', False):
+                self._audio_init_warned = True
+                self.log(f"Audio output unavailable: {error}", "#ffaa00")
+            return False
+        self.audio_stream = stream
+        self.audio_stream_rate = rate
+        self._audio_init_warned = False
+        audio_logger.info("Audio output opened: rate=%d Hz", rate)
+        return True
+
+    def _reset_audio_stream(self):
+        stream = getattr(self, 'audio_stream', None)
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+        self.audio_stream = None
+        self.audio_stream_rate = None
+
+    def _play_audio(self, data, src_rate):
+        """Resample to the stream rate and write it, opening the stream on demand."""
+        if getattr(self, 'audio_stream', None) is None or getattr(self, 'audio_stream_rate', None) is None:
+            if not self.init_audio():
+                return
+        try:
+            samples = resample_audio(data, src_rate, self.audio_stream_rate)
+            if samples.size == 0:
+                return
+            if not self.audio_stream.active:
+                try:
+                    self.audio_stream.stop()
+                except Exception:
+                    pass
+                self.audio_stream.start()
+            self.audio_stream.write(samples)
         except Exception as e:
-            self.log(f"Audio init error: {e}")
+            logger.debug(f"Audio playback error: {e}")
+            audio_logger.debug("Audio playback error: %s", e)
+            self._reset_audio_stream()
 
     @pyqtSlot(np.ndarray)
     def on_raw_audio(self, data):
         """Play raw audio data."""
-        if hasattr(self, 'audio_stream') and self.audio_stream and self.monitor_raw_cb.isChecked():
-            try:
-                self.audio_stream.write(data.astype(np.float32))
-            except Exception:
-                pass
+        try:
+            if self.monitor_raw_cb.isChecked():
+                self._play_audio(data, RAW_MONITOR_SAMPLE_RATE)
+        except Exception as e:
+            logger.debug(f"Raw audio monitor error: {e}")
 
     @pyqtSlot(np.ndarray)
     def on_voice_audio(self, data):
@@ -4035,35 +4339,9 @@ class ModernTetraGUI(QMainWindow):
         if self.hear_voice_cb.isChecked() and len(data) > 0:
             play_data = np.clip(data.astype(np.float32), -1.0, 1.0)
             try:
-                # Ensure audio stream exists and is started
-                if not hasattr(self, 'audio_stream') or self.audio_stream is None:
-                    self.init_audio()
-                
-                if hasattr(self, 'audio_stream') and self.audio_stream:
-                    # Check if stream is active, restart if needed
-                    if not self.audio_stream.active:
-                        try:
-                            self.audio_stream.stop()
-                        except:
-                            pass
-                        self.audio_stream.start()
-                    
-                    # Write audio data - YOU WILL HEAR THIS LIVE!
-                    self.audio_stream.write(play_data)
+                self._play_audio(play_data, VOICE_SAMPLE_RATE)
             except Exception as e:
                 logger.debug(f"Audio playback error: {e}")
-                # Try to reinitialize audio stream
-                try:
-                    if hasattr(self, 'audio_stream') and self.audio_stream:
-                        try:
-                            self.audio_stream.stop()
-                        except:
-                            pass
-                    self.init_audio()
-                    if hasattr(self, 'audio_stream') and self.audio_stream:
-                        self.audio_stream.write(play_data)
-                except Exception as e2:
-                    logger.debug(f"Audio reinit failed: {e2}")
 
     def save_recording(self):
         """Close current recording file."""
@@ -5087,7 +5365,8 @@ class ModernTetraGUI(QMainWindow):
         self.decrypt_label.setText(f"🔒 {self.decrypted_count}/{self.frame_count}")
         
         # Update recording status
-        if self.recording_active and self.recording_start_time:
+        live = bool(self.recording_active and self.recording_start_time)
+        if live:
             duration = datetime.now() - self.recording_start_time
             seconds = int(duration.total_seconds())
             hours = seconds // 3600
@@ -5103,32 +5382,16 @@ class ModernTetraGUI(QMainWindow):
                     size_str = f"{size_bytes/1024:.1f} KB"
             
             self.recording_status_label.setText(f"🔴 LIVE | {hours:02}:{minutes:02}:{secs:02} | {size_str}")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #ff0000; background-color: #220000;")
         else:
             self.recording_status_label.setText("⚫ Not Recording")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #888888;")
-        
-        # Update recording status
-        if self.recording_active and self.recording_start_time:
-            duration = datetime.now() - self.recording_start_time
-            seconds = int(duration.total_seconds())
-            hours = seconds // 3600
-            minutes = (seconds % 3600) // 60
-            secs = seconds % 60
-            
-            size_str = "0 B"
-            if hasattr(self, 'current_wav_file') and os.path.exists(self.current_wav_file):
-                size_bytes = os.path.getsize(self.current_wav_file)
-                if size_bytes > 1024*1024:
-                    size_str = f"{size_bytes/(1024*1024):.1f} MB"
-                else:
-                    size_str = f"{size_bytes/1024:.1f} KB"
-            
-            self.recording_status_label.setText(f"🔴 LIVE | {hours:02}:{minutes:02}:{secs:02} | {size_str}")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #ff0000; background-color: #220000;")
-        else:
-            self.recording_status_label.setText("⚫ Not Recording")
-            self.recording_status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #888888;")
+
+        # Restyling on every tick forces a repaint, so only do it when the state flips.
+        if getattr(self, "_recording_live_style", None) != live:
+            self._recording_live_style = live
+            self.recording_status_label.setStyleSheet(
+                "font-weight: bold; padding: 5px; color: #ff0000; background-color: #220000;"
+                if live else "font-weight: bold; padding: 5px; color: #888888;"
+            )
     
     def update_tetra_status(self):
         """Update TETRA signal detection status indicator."""
@@ -5455,12 +5718,10 @@ Examples:
             logger.info(f"Set gain to {args.gain:.1f} dB")
         
         if args.sample_rate != 2.4:
-            # Convert sample rate to slider value (0 = 1.8 MHz, 6 = 2.4 MHz)
-            # Formula: slider_value = (sample_rate - 1.8) / 0.1
-            slider_val = int((args.sample_rate - 1.8) / 0.1)
-            slider_val = max(0, min(6, slider_val))  # Clamp to valid range
+            rates = window.valid_sample_rates
+            slider_val = min(range(len(rates)), key=lambda i: abs(rates[i] - args.sample_rate))
             window.sample_rate_slider.setValue(slider_val)
-            logger.info(f"Set sample rate to {args.sample_rate:.1f} MHz")
+            logger.info(f"Set sample rate to {rates[slider_val]:.3f} MHz")
         
         if args.monitor_audio:
             window.hear_voice_cb.setChecked(True)

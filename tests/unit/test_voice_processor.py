@@ -71,7 +71,7 @@ class TestVoiceProcessor:
         
         # Mock subprocess to avoid actually calling codec
         with patch('tetraear.audio.voice.subprocess.run') as mock_run:
-            def _side_effect(args, stdout=None, stderr=None, check=None, timeout=None):
+            def _side_effect(args, stdout=None, stderr=None, check=None, timeout=None, **kwargs):
                 # args: [exe, in, out]
                 exe = os.path.basename(str(args[0])).lower()
                 out_path = str(args[2])

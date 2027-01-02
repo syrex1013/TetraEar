@@ -7,6 +7,7 @@ These binaries are from ETSI TS 300 395-2 (speech codec reference implementation
 - sdecoder/scoder: speech decoder/coder (serial vocoder bits <-> speech samples)
 """
 
+import math
 import os
 import struct
 import subprocess
@@ -17,11 +18,21 @@ from pathlib import Path
 # Codec paths
 TETRAEAR_ROOT = Path(__file__).resolve().parents[1]
 CODEC_DIR = str(TETRAEAR_ROOT / "tetra_codec" / "bin")
+EXE_SUFFIX = '.exe' if os.name == 'nt' else ''
+
+
+def codec_binary(name):
+    """Return path to a codec binary, preferring the platform-native name."""
+    candidates = [name + EXE_SUFFIX, name, name + '.exe']
+    for candidate in candidates:
+        path = os.path.join(CODEC_DIR, candidate)
+        if os.path.exists(path):
+            return path
+    return os.path.join(CODEC_DIR, name + EXE_SUFFIX)
+
+
 CODECS = {
-    'cdecoder': os.path.join(CODEC_DIR, 'cdecoder.exe'),
-    'ccoder': os.path.join(CODEC_DIR, 'ccoder.exe'),
-    'sdecoder': os.path.join(CODEC_DIR, 'sdecoder.exe'),
-    'scoder': os.path.join(CODEC_DIR, 'scoder.exe'),
+    name: codec_binary(name) for name in ('cdecoder', 'ccoder', 'sdecoder', 'scoder')
 }
 
 def test_codec_exists(codec_name, codec_path):
@@ -293,61 +304,59 @@ def test_sdecoder():
             pass
 
 def test_scoder():
-    """Test scoder.exe (speech coder: speech samples -> serial vocoder bits + local synthesis)."""
+    """Test scoder (speech coder: speech samples -> serial vocoder bits + local synthesis)."""
     print("\n" + "="*60)
-    print("Testing scoder.exe (Signaling Encoder)")
+    print("Testing scoder (Speech Coder)")
     print("="*60)
-    
+
     codec_path = CODECS['scoder']
     if not test_codec_exists('scoder', codec_path):
         return False
-    
-    # scoder likely uses similar format to ccoder
-    with tempfile.NamedTemporaryFile(mode='wb', delete=False, suffix='.sig') as tmp_in:
-        # Write test signaling data
-        for i in range(100):
-            tmp_in.write(struct.pack('<h', i % 256))
+
+    # scoder reads 16-bit PCM speech samples, 240 samples per frame.
+    with tempfile.NamedTemporaryFile(mode='wb', delete=False, suffix='.raw') as tmp_in:
+        for i in range(2 * 240):
+            tmp_in.write(struct.pack('<h', int(8000 * math.sin(i / 10.0))))
         tmp_in_path = tmp_in.name
-    
-    tmp_out_path = tmp_in_path + ".out"
-    
+
+    tmp_serial_path = tmp_in_path + ".serial"
+    tmp_synth_path = tmp_in_path + ".synth"
+
     try:
         result = subprocess.run(
-            [codec_path, tmp_in_path, tmp_out_path],
+            [codec_path, tmp_in_path, tmp_serial_path, tmp_synth_path],
             capture_output=True,
             text=True,
             timeout=10
         )
-        
-        if os.path.exists(tmp_out_path):
-            output_size = os.path.getsize(tmp_out_path)
-            print(f"  Output file size: {output_size} bytes")
-            
-            if output_size > 0:
-                print("  [OK] scoder produced output")
-                if result.returncode == 0:
-                    print("  [OK] scoder completed successfully")
-                    return True
-                else:
-                    print(f"  [WARN] scoder returned code {result.returncode}")
-                    return True
+
+        serial_size = os.path.getsize(tmp_serial_path) if os.path.exists(tmp_serial_path) else 0
+        synth_size = os.path.getsize(tmp_synth_path) if os.path.exists(tmp_synth_path) else 0
+        print(f"  Serial output size: {serial_size} bytes (expected 552 for 2 frames)")
+        print(f"  Synthesis output size: {synth_size} bytes (expected 960 for 2 frames)")
+
+        if serial_size > 0 and synth_size > 0:
+            print("  [OK] scoder produced serial bits and synthesis")
+            if result.returncode == 0:
+                print("  [OK] scoder completed successfully")
             else:
-                print("  [FAIL] scoder produced empty output")
-                return False
-        else:
-            print("  [FAIL] scoder did not create output file")
-            if result.stderr:
-                print(f"  stderr: {result.stderr[:200]}")
-            return False
-            
+                print(f"  [WARN] scoder returned code {result.returncode}")
+            return True
+
+        print("  [FAIL] scoder did not create output files or produced empty output")
+        if result.stderr:
+            print(f"  stderr: {result.stderr[:200]}")
+        return False
+
     except Exception as e:
         print(f"  [FAIL] Error running scoder: {e}")
         return False
     finally:
         try:
             os.remove(tmp_in_path)
-            if os.path.exists(tmp_out_path):
-                os.remove(tmp_out_path)
+            for path in (tmp_serial_path, tmp_synth_path):
+                if os.path.exists(path):
+                    os.remove(path)
         except:
             pass
 
