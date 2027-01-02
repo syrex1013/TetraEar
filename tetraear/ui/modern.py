@@ -1872,6 +1872,7 @@ class CaptureThread(QThread):
     error_occurred = pyqtSignal(str)
     status_update = pyqtSignal(str)
     spectrum_update = pyqtSignal(np.ndarray, np.ndarray)
+    sample_rate_changed = pyqtSignal(float)
     
     def __init__(self):
         super().__init__()
@@ -1941,13 +1942,15 @@ class CaptureThread(QThread):
         rate = closest_rate
         
         self.sample_rate = rate
+        self.sample_rate_changed.emit(rate)
         if self.capture and self.capture.sdr:
             try:
                 # RTL-SDR requires restart for sample rate change usually, but let's try
                 self.capture.sdr.sample_rate = rate
+                self.capture.sample_rate = rate
                 if self.processor:
                     self.processor.sample_rate = rate
-                self.status_update.emit(f"Sample rate set to {rate/1e6:.1f} MHz")
+                self.status_update.emit(f"Sample rate set to {rate/1e6:.3f} MHz")
             except Exception as e:
                 self.error_occurred.emit(f"Failed to set sample rate: {e}")
     
@@ -1980,6 +1983,17 @@ class CaptureThread(QThread):
                 self.error_occurred.emit("Failed to open RTL-SDR")
                 return
             
+            # RTLCapture may round the requested rate to one the SDR supports.
+            # The DSP must run at the rate actually applied to the device.
+            actual_rate = self.capture.sample_rate
+            if abs(actual_rate - self.sample_rate) > 1.0:
+                logger.warning(
+                    "Requested sample rate %.3f MHz, SDR runs at %.3f MHz - syncing DSP to actual rate",
+                    self.sample_rate / 1e6, actual_rate / 1e6,
+                )
+            self.sample_rate = actual_rate
+            self.sample_rate_changed.emit(actual_rate)
+            
             self.processor = SignalProcessor(sample_rate=self.sample_rate)
             self.decoder = TetraDecoder(auto_decrypt=self.auto_decrypt)
             logger.info("Auto-Decrypt: %s", "ON" if self.auto_decrypt else "OFF")
@@ -1993,7 +2007,9 @@ class CaptureThread(QThread):
              
             self.voice_processor = VoiceProcessor()
             
-            self.status_update.emit(f"✓ Started - {self.frequency/1e6:.3f} MHz")
+            self.status_update.emit(
+                f"✓ Started - {self.frequency/1e6:.3f} MHz @ {self.sample_rate/1e6:.3f} MHz"
+            )
             
             while self.running:
                 try:
@@ -3896,6 +3912,19 @@ class ModernTetraGUI(QMainWindow):
         # Update capture thread if running
         if hasattr(self, 'capture_thread') and self.capture_thread and self.capture_thread.isRunning():
             self.capture_thread.set_sample_rate(self.sample_rate)
+
+    def on_actual_sample_rate_changed(self, rate_hz):
+        """Reflect the sample rate actually applied to the SDR in the UI."""
+        self.sample_rate = rate_hz
+        if not hasattr(self, 'valid_sample_rates') or not hasattr(self, 'sample_rate_slider'):
+            return
+        for idx, mhz in enumerate(self.valid_sample_rates):
+            if abs(mhz * 1e6 - rate_hz) < 1.0:
+                self.sample_rate_slider.blockSignals(True)
+                self.sample_rate_slider.setValue(idx)
+                self.sample_rate_slider.blockSignals(False)
+                self.sample_rate_label.setText(f"{mhz:.3f} MHz")
+                break
     
     def on_zoom_changed(self, value):
         """Handle zoom slider change."""
@@ -4046,9 +4075,11 @@ class ModernTetraGUI(QMainWindow):
             
             # Get sample rate from slider
             if hasattr(self, 'sample_rate_slider'):
-                # Value 0 = 1.8 MHz, value 82 = 10.0 MHz
                 slider_value = self.sample_rate_slider.value()
-                sample_rate = (1.8 + slider_value * 0.1) * 1e6
+                if hasattr(self, 'valid_sample_rates') and slider_value < len(self.valid_sample_rates):
+                    sample_rate = self.valid_sample_rates[slider_value] * 1e6
+                else:
+                    sample_rate = 2.4e6  # Default per TETRA spec
             else:
                 sample_rate = 2.4e6  # Default per TETRA spec
             
@@ -4067,6 +4098,7 @@ class ModernTetraGUI(QMainWindow):
             self.capture_thread.frame_decoded.connect(self.on_frame)
             self.capture_thread.error_occurred.connect(self.on_error)
             self.capture_thread.status_update.connect(self.on_status)
+            self.capture_thread.sample_rate_changed.connect(self.on_actual_sample_rate_changed)
             self.capture_thread.spectrum_update.connect(self.on_spectrum)
             self.capture_thread.raw_audio_data.connect(self.on_raw_audio)
             self.capture_thread.voice_audio_data.connect(self.on_voice_audio)
@@ -5686,12 +5718,10 @@ Examples:
             logger.info(f"Set gain to {args.gain:.1f} dB")
         
         if args.sample_rate != 2.4:
-            # Convert sample rate to slider value (0 = 1.8 MHz, 6 = 2.4 MHz)
-            # Formula: slider_value = (sample_rate - 1.8) / 0.1
-            slider_val = int((args.sample_rate - 1.8) / 0.1)
-            slider_val = max(0, min(6, slider_val))  # Clamp to valid range
+            rates = window.valid_sample_rates
+            slider_val = min(range(len(rates)), key=lambda i: abs(rates[i] - args.sample_rate))
             window.sample_rate_slider.setValue(slider_val)
-            logger.info(f"Set sample rate to {args.sample_rate:.1f} MHz")
+            logger.info(f"Set sample rate to {rates[slider_val]:.3f} MHz")
         
         if args.monitor_audio:
             window.hear_voice_cb.setChecked(True)
