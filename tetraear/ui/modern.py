@@ -197,6 +197,10 @@ from tetraear.core.crypto import TetraKeyManager
 from tetraear.core.mcc_mnc import get_location_info
 from tetraear.core.validator import TetraSignalValidator
 from tetraear.core.location import LocationParser
+from tetraear.ui.frame_table_buffer import (
+    FRAMES_FLUSH_INTERVAL_MS,
+    FrameRowBatcher,
+)
 from tetraear.signal.scanner import FrequencyScanner
 from tetraear.audio.voice import VoiceProcessor
 
@@ -2486,12 +2490,20 @@ class ModernTetraGUI(QMainWindow):
         # Initialize audio
         self.init_audio()
 
-        # Auto-size table columns periodically (throttled) so columns fit content.
+        # Auto-size the small tables when their row count changes. The decoded
+        # frames table is intentionally excluded: resizing columns over a large,
+        # constantly growing table forces full relayouts and makes the tab flicker.
         self._autosize_state: dict[str, int] = {}
         self._autosize_timer = QTimer(self)
         self._autosize_timer.timeout.connect(self._autosize_tables)
         self._autosize_timer.start(2000)
         QTimer.singleShot(0, self._autosize_tables)
+
+        # Decoded frames are buffered and inserted in throttled batches.
+        self._frames_batcher = FrameRowBatcher()
+        self._frames_flush_timer = QTimer(self)
+        self._frames_flush_timer.setSingleShot(True)
+        self._frames_flush_timer.timeout.connect(self._flush_frames_batch)
 
     def _autosize_table(self, table: QTableWidget, *, max_width: int = 520) -> None:
         """Resize columns to fit contents, clamping overly wide columns."""
@@ -2506,8 +2518,6 @@ class ModernTetraGUI(QMainWindow):
     def _autosize_tables(self) -> None:
         """Auto-size all tables when row count changes."""
         tables: list[tuple[str, QTableWidget, int]] = []
-        if hasattr(self, "frames_table"):
-            tables.append(("frames_table", self.frames_table, 600))
         if hasattr(self, "calls_table"):
             tables.append(("calls_table", self.calls_table, 320))
         if hasattr(self, "groups_table"):
@@ -2524,6 +2534,43 @@ class ModernTetraGUI(QMainWindow):
                 self._autosize_table(table, max_width=cap)
             except Exception:
                 continue
+
+    def _queue_frame_row(self, items: list) -> None:
+        """Buffer a rendered frame row and schedule a throttled table flush."""
+        self._frames_batcher.add(items)
+        if not self._frames_flush_timer.isActive():
+            self._frames_flush_timer.start(FRAMES_FLUSH_INTERVAL_MS)
+
+    def _flush_frames_batch(self) -> None:
+        """Insert buffered frame rows in one repaint and keep the table bounded."""
+        rows = self._frames_batcher.trim_batch(self._frames_batcher.drain())
+        if not rows:
+            return
+        table = self.frames_table
+        try:
+            table.setUpdatesEnabled(False)
+            drop = self._frames_batcher.rows_to_drop(table.rowCount(), len(rows))
+            if drop:
+                table.model().removeRows(0, min(drop, table.rowCount()))
+            start = table.rowCount()
+            table.setRowCount(start + len(rows))
+            for offset, items in enumerate(rows):
+                row = start + offset
+                for col, item in enumerate(items):
+                    if item is not None:
+                        table.setItem(row, col, item)
+        except Exception:
+            logger.debug("Failed to flush decoded frames batch", exc_info=True)
+        finally:
+            table.setUpdatesEnabled(True)
+        if self.autoscroll_cb.isChecked():
+            table.scrollToBottom()
+
+    def clear_frames_table(self) -> None:
+        """Clear buffered and displayed decoded frames."""
+        self._frames_batcher.clear()
+        self._frames_flush_timer.stop()
+        self.frames_table.setRowCount(0)
     
     def load_settings(self):
         """Load initial settings."""
@@ -3103,7 +3150,7 @@ class ModernTetraGUI(QMainWindow):
         control_layout.addWidget(self.autoscroll_cb)
         
         clear_btn = QPushButton("Clear")
-        clear_btn.clicked.connect(lambda: self.frames_table.setRowCount(0))
+        clear_btn.clicked.connect(self.clear_frames_table)
         control_layout.addWidget(clear_btn)
         
         control_layout.addStretch()
@@ -3130,10 +3177,10 @@ class ModernTetraGUI(QMainWindow):
         header = self.frames_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)  # Description stretches
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)  # Message stretches
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)  # Status stretches
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)  # Data stretches
         
@@ -3592,6 +3639,7 @@ class ModernTetraGUI(QMainWindow):
         self.tetra_valid_frames = 0
         self.signal_present = False
         self.first_frame_time = None
+        self._frames_batcher.clear()
         self.frames_table.setRowCount(0)
         self.calls_table.setRowCount(0)
         self.groups_table.setRowCount(0)
@@ -4693,8 +4741,7 @@ class ModernTetraGUI(QMainWindow):
             if not has_sds:
                 return
             
-        row = self.frames_table.rowCount()
-        self.frames_table.insertRow(row)
+        row_items: list = []
         
         # Determine row color based on frame type - Enhanced colors
         row_bg = None
@@ -4739,11 +4786,11 @@ class ModernTetraGUI(QMainWindow):
             return item
 
         time_str = datetime.now().strftime("%H:%M:%S")
-        self.frames_table.setItem(row, 0, create_item(time_str))
+        row_items.append(create_item(time_str))
         
-        self.frames_table.setItem(row, 1, create_item(frame['number']))
+        row_items.append(create_item(frame['number']))
         
-        self.frames_table.setItem(row, 2, create_item(type_name))
+        row_items.append(create_item(type_name))
         
         # Build description with all available metadata
         desc = frame.get('additional_info', {}).get('description', '')
@@ -4806,8 +4853,8 @@ class ModernTetraGUI(QMainWindow):
         if is_test:
             desc = "[TEST] " + desc
         
-        self.frames_table.setItem(row, 3, create_item(desc))
-        self.frames_table.setItem(row, 4, create_item(message_text))
+        row_items.append(create_item(desc))
+        row_items.append(create_item(message_text))
         
         enc_text = "Yes" if frame.get('encrypted') else "No"
         if frame.get("encryption_suspected") and not frame.get("encrypted"):
@@ -4821,7 +4868,7 @@ class ModernTetraGUI(QMainWindow):
             enc_color = QColor(255, 100, 100)
         else:
             enc_color = QColor(100, 255, 100)
-        self.frames_table.setItem(row, 5, create_item(enc_text, enc_color))
+        row_items.append(create_item(enc_text, enc_color))
         
         status_text = ""
         status_color = None
@@ -4849,7 +4896,7 @@ class ModernTetraGUI(QMainWindow):
         else:
             status_text = "Clear"
             
-        self.frames_table.setItem(row, 6, create_item(status_text, status_color))
+        row_items.append(create_item(status_text, status_color))
         
         # Data Column - Prioritize decoded text but filter garbled
         data_str = ""
@@ -4967,7 +5014,7 @@ class ModernTetraGUI(QMainWindow):
             else:
                 data_str = ""
                   
-        self.frames_table.setItem(row, 7, create_item(data_str))
+        row_items.append(create_item(data_str))
         
         # Country column (new) - extract from MCC/MNC
         country_str = ""
@@ -4984,7 +5031,7 @@ class ModernTetraGUI(QMainWindow):
             if mcc:
                 country_str = get_location_info(str(mcc), str(mnc) if mnc else None)
         
-        self.frames_table.setItem(row, 8, create_item(country_str))
+        row_items.append(create_item(country_str))
 
         # Persist full frames table row to dedicated JSONL log.
         try:
@@ -5017,9 +5064,7 @@ class ModernTetraGUI(QMainWindow):
         except Exception:
             pass
         
-        # Auto-scroll
-        if self.autoscroll_cb.isChecked():
-            self.frames_table.scrollToBottom()
+        self._queue_frame_row(row_items)
 
     
     @pyqtSlot(str)
