@@ -193,6 +193,7 @@ import tempfile
 from tetraear.signal.capture import RTLCapture
 from tetraear.signal.processor import SignalProcessor
 from tetraear.core.decoder import TetraDecoder
+from tetraear.core.keyfile import load_key_file
 from tetraear.core.crypto import TetraKeyManager
 from tetraear.core.mcc_mnc import get_location_info
 from tetraear.core.validator import TetraSignalValidator
@@ -3897,43 +3898,34 @@ class ModernTetraGUI(QMainWindow):
             self.log("Scan complete: No signals found")
     
     def on_load_keys(self):
-        """Load encryption keys."""
+        """Load encryption keys from a key file (ALGORITHM[:KEY_ID]:HEX_KEY)."""
         file_path, _ = QFileDialog.getOpenFileName(self, "Load Keys", "", "Key Files (*.txt);;All Files (*.*)")
-        if file_path:
-            try:
-                # Load keys from file
-                keys_loaded = []
-                with open(file_path, 'r') as f:
-                    for line in f:
-                        line = line.strip()
-                        # Skip comments and empty lines
-                        if not line or line.startswith('#') or line.startswith('//'):
-                            continue
-                        
-                        # Remove any non-hex characters
-                        key = ''.join(c for c in line if c in '0123456789abcdefABCDEF')
-                        
-                        # Validate key length (80 bits = 20 hex chars, but accept 16-32 chars)
-                        if 16 <= len(key) <= 32:
-                            keys_loaded.append(key.lower())
-                
-                if keys_loaded:
-                    # Pass keys to capture thread if running
-                    if self.capture_thread and self.capture_thread.isRunning():
-                        self.capture_thread.set_keys(keys_loaded)
-                    
-                    # Store keys for future captures
-                    self.encryption_keys = keys_loaded
-                    
-                    self.log(f"✅ Loaded {len(keys_loaded)} encryption keys from {file_path}")
-                    self.log(f"🔑 Auto-decrypt will try these keys on encrypted frames")
-                else:
-                    self.log(f"⚠️ No valid keys found in {file_path}")
-            except Exception as e:
-                self.log(f"❌ Error loading keys: {e}")
-                logger.error(f"Error loading keys: {e}")
+        if not file_path:
+            return
+        try:
+            result = load_key_file(file_path)
 
-    
+            if result.keys:
+                # Pass keys to capture thread if running
+                if self.capture_thread and self.capture_thread.isRunning():
+                    self.capture_thread.set_keys(result.keys)
+
+                # Store keys for future captures
+                self.encryption_keys = result.keys
+
+                self.log(f"✅ Loaded {len(result.keys)} encryption keys from {file_path}")
+                self.log(f"🔑 Auto-decrypt will try these keys on encrypted frames")
+            else:
+                self.log(f"⚠️ No valid keys found in {file_path}")
+
+            for error in result.errors[:5]:
+                self.log(f"⚠️ Skipped {error}")
+            if len(result.errors) > 5:
+                self.log(f"⚠️ ... and {len(result.errors) - 5} more invalid line(s)")
+        except Exception as e:
+            self.log(f"❌ Error loading keys: {e}")
+            logger.error(f"Error loading keys: {e}")
+
     @pyqtSlot(float, float)
     def on_signal(self, freq, power):
         """Handle signal detection."""

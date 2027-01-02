@@ -103,41 +103,70 @@ class TetraDecoder:
     def set_keys(self, keys):
         """
         Set user-provided encryption keys for bruteforce attempts.
-        
+
         Args:
-            keys: List of hex key strings (without '0x' prefix)
+            keys: Iterable of entries, each either a hex key string (algorithm
+                inferred from the key length) or an (algorithm, key) tuple where
+                key is a hex string or bytes, as produced by
+                tetraear.core.keyfile.
         """
         self.user_keys = []
-        for key_str in keys:
+        for entry in keys:
+            key_str = entry
             try:
-                # Remove any whitespace or separators
-                key_str = key_str.replace(' ', '').replace(':', '').replace('-', '')
-                
-                # Convert hex string to bytes
-                key_bytes = bytes.fromhex(key_str)
-                
-                # Determine encryption type based on key length.
-                # TEA1 uses 80-bit keys (10 bytes); TEA2/TEA3/TEA4 are 128-bit (16 bytes).
-                if len(key_bytes) == 10:
-                    self.user_keys.append(('TEA1', key_bytes))
-                elif len(key_bytes) == 16:
-                    # Try the same 128-bit key across TEA2/TEA3/TEA4 (practical bruteforce).
-                    self.user_keys.append(('TEA2', key_bytes))
-                    self.user_keys.append(('TEA3', key_bytes))
-                    self.user_keys.append(('TEA4', key_bytes))
-                elif len(key_bytes) == 32:
-                    # Some sources provide 256-bit keys; fall back to first 128 bits.
-                    logger.warning("256-bit key provided; using first 128 bits for TEA2/TEA3/TEA4 attempts")
-                    key_128 = key_bytes[:16]
-                    self.user_keys.append(('TEA2', key_128))
-                    self.user_keys.append(('TEA3', key_128))
-                    self.user_keys.append(('TEA4', key_128))
+                if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                    algorithm, key_value = entry
+                    key_str = key_value
+                    if isinstance(key_value, (bytes, bytearray)):
+                        key_bytes = bytes(key_value)
+                    else:
+                        key_bytes = bytes.fromhex(
+                            str(key_value).replace(' ', '').replace(':', '').replace('-', '')
+                        )
+                    if algorithm:
+                        algorithm = str(algorithm).upper()
+                        self.user_keys.extend(self._expand_key(algorithm, key_bytes))
+                    else:
+                        self.user_keys.extend(self._infer_keys(key_bytes))
                 else:
-                    logger.warning(f"Invalid key length: {len(key_bytes)} bytes (expected 10 or 16)")
+                    key_str = entry.replace(' ', '').replace(':', '').replace('-', '')
+                    self.user_keys.extend(self._infer_keys(bytes.fromhex(key_str)))
             except Exception as e:
                 logger.error(f"Failed to parse key '{key_str}': {e}")
-        
+
         logger.info(f"Loaded {len(self.user_keys)} user-provided encryption keys")
+
+    def _expand_key(self, algorithm, key_bytes):
+        """Validate a key against an explicit algorithm."""
+        if algorithm == 'TEA1':
+            expected = 10
+        elif algorithm in ('TEA2', 'TEA3', 'TEA4'):
+            expected = 16
+        else:
+            logger.warning(f"Invalid key algorithm: {algorithm} (expected TEA1, TEA2, TEA3 or TEA4)")
+            return []
+        if len(key_bytes) != expected:
+            logger.warning(
+                f"Invalid key length for {algorithm}: {len(key_bytes)} bytes (expected {expected})"
+            )
+            return []
+        return [(algorithm, key_bytes)]
+
+    def _infer_keys(self, key_bytes):
+        """Infer the algorithm(s) to try from the key length."""
+        # TEA1 uses 80-bit keys (10 bytes); TEA2/TEA3/TEA4 are 128-bit (16 bytes).
+        if len(key_bytes) == 10:
+            return [('TEA1', key_bytes)]
+        if len(key_bytes) == 16:
+            # Try the same 128-bit key across TEA2/TEA3/TEA4 (practical bruteforce).
+            return [('TEA2', key_bytes), ('TEA3', key_bytes), ('TEA4', key_bytes)]
+        if len(key_bytes) == 32:
+            # Some sources provide 256-bit keys; fall back to first 128 bits.
+            logger.warning("256-bit key provided; using first 128 bits for TEA2/TEA3/TEA4 attempts")
+            key_128 = key_bytes[:16]
+            return [('TEA2', key_128), ('TEA3', key_128), ('TEA4', key_128)]
+        logger.warning(f"Invalid key length: {len(key_bytes)} bytes (expected 10 or 16)")
+        return []
         
     def symbols_to_bits(self, symbols, *, swap_bits: bool = False):
         """
